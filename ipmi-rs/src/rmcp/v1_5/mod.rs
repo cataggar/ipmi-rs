@@ -230,6 +230,10 @@ impl State {
         self.socket.require_rmcp_plus()
     }
 
+    pub(crate) fn session_id(&self) -> Option<NonZeroU32> {
+        self.session_id
+    }
+
     pub fn activate(
         mut self,
         authentication_caps: &ChannelAuthenticationCapabilities,

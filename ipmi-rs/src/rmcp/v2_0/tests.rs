@@ -2658,6 +2658,19 @@ fn successful_capture_reconnect_uses_fresh_authenticated_identity_and_surfaces_g
             2,
             &[],
         );
+        let (close_session, addr) = read_from_secure(&peer, &mut crypto);
+        assert_eq!(addr, old_addr);
+        assert_eq!(close_session.payload[5], 0x3c);
+        assert_eq!(&close_session.payload[6..10], &0x87654321u32.to_le_bytes());
+        reply_command_to(
+            &peer,
+            old_addr,
+            &mut crypto,
+            &close_session,
+            0x12345678,
+            3,
+            &[],
+        );
 
         let (mut new_crypto, from, console_id) = serve_new_handshake(&peer);
         assert_ne!(old_addr, from);

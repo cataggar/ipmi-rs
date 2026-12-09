@@ -207,7 +207,7 @@ fn reserved_netfn_identity_checks_actual_response_pair() {
     assert!(matches!(
         ipmi.send_recv(GetCapabilities(CapabilitySelector::Platform)),
         Err(IpmiError::UnexpectedResponse {
-            netfn_sent: NetFn::Reserved(0x2c),
+            netfn_sent: NetFn::GroupExtension,
             netfn_recvd: NetFn::Reserved(0x31),
             ..
         })

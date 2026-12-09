@@ -5,7 +5,7 @@
 
 use crate::connection::{IpmiCommand, Message, NetFn};
 
-const HPM_NETFN: NetFn = NetFn::Reserved(0x2c);
+const HPM_NETFN: NetFn = NetFn::GroupExtension;
 
 fn request(cmd: u8, data: Vec<u8>) -> Message {
     Message::new_request(HPM_NETFN, cmd, data)

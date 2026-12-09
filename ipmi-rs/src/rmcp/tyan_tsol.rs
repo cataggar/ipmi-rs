@@ -9,8 +9,8 @@ use std::{
 use crate::{
     app::{
         auth::{
-            GetChannelAuthenticationCapabilities, PrivilegeLevel, SetSessionPrivilegeError,
-            SetSessionPrivilegeLevel,
+            GetChannelAuthenticationCapabilities, PrivilegeLevel, SetSessionPrivilegeLevel,
+            SetSessionPrivilegeLevelError,
         },
         tyan_tsol::{TsolEndpoint, TsolKeystroke, TsolStart, TsolStop, UnexpectedTsolResponse},
         ChannelAccessMode, ChannelMediumType, ChannelPrivilegeLevel, ChannelProtocolType,
@@ -33,7 +33,7 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 type CommandError = IpmiError<RmcpIpmiError, UnexpectedTsolResponse>;
 type ProbeError = IpmiError<RmcpIpmiError, crate::connection::NotEnoughData>;
-type PrivilegeError = IpmiError<RmcpIpmiError, SetSessionPrivilegeError>;
+type PrivilegeError = IpmiError<RmcpIpmiError, SetSessionPrivilegeLevelError>;
 
 /// A bounded receive failure; the session stops on every such failure.
 #[derive(Debug)]
@@ -242,7 +242,7 @@ impl Rmcp {
         eligible_v15(ipmi.inner_mut())?.set_tsol_active_privilege(None);
         let active = ipmi
             .send_recv(SetSessionPrivilegeLevel {
-                privilege: PrivilegeLevel::Administrator,
+                privilege_level: PrivilegeLevel::Administrator,
             })
             .map_err(TsolError::SetSessionPrivilege)?;
         if active != PrivilegeLevel::Administrator {
