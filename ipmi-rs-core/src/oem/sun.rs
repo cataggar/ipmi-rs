@@ -40,7 +40,7 @@ impl OemCommand for GetVersion {
     const MANUFACTURER_ID: u32 = 42;
 
     fn into_message(self) -> Message {
-        Message::new_request(NetFn::Reserved(0x2E), 0x24, Vec::new())
+        Message::new_request(NetFn::OemGroup, 0x24, Vec::new())
     }
 
     fn parse_success_response(data: &[u8]) -> Result<Self::Output, Self::Error> {

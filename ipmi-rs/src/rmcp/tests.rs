@@ -238,3 +238,122 @@ fn no_backend_can_activate_ipmi15_without_crypto() {
     assert!(rmcp.is_active());
     assert!(!rmcp.is_rmcp_plus());
 }
+
+#[test]
+fn deactivate_without_session_is_not_active() {
+    // `Rmcp::new` only resolves the address; `deactivate` must return
+    // before any socket is bound or any packet is sent.
+    let mut rmcp = Rmcp::new("127.0.0.1:623", Duration::from_millis(10)).expect("resolve address");
+
+    assert!(matches!(
+        rmcp.deactivate(),
+        Err(DeactivationError::NotActive)
+    ));
+    assert!(!rmcp.is_active());
+}
+
+#[test]
+fn deactivate_and_reactivate_close_previous_session_after_prechecks() {
+    fn serve_v15_activation(peer: &UdpSocket, session_id: u32) -> std::net::SocketAddr {
+        let mut input = [0; 1024];
+        let (_, from) = peer.recv_from(&mut input).unwrap();
+        let pong = ASFMessage {
+            message_tag: 0xc8,
+            message_type: ASFMessageType::Pong {
+                enterprise_number: 4542,
+                oem_data: 0,
+                supported_entities: SupportedEntities { ipmi: true },
+                supported_interactions: SupportedInteractions {
+                    rcmp_security: false,
+                    dmtf_dash: false,
+                },
+            },
+        };
+        let wire = RmcpHeader::new_asf(0xff).write_infallible(|b| pong.write_data(b));
+        peer.send_to(&wire, from).unwrap();
+
+        let id_bytes = session_id.to_le_bytes();
+        let challenge = [&id_bytes[..], &[0x42; 16]].concat();
+        let activated = [&[0][..], &id_bytes[..], &[1, 0, 0, 0, 4][..]].concat();
+        for (command, body) in [
+            (0x38, &[0x0e, 0x81, 0, 1, 0, 0, 0, 0][..]),
+            (0x39, challenge.as_slice()),
+            (0x3a, activated.as_slice()),
+        ] {
+            let (len, sender) = peer.recv_from(&mut input).unwrap();
+            assert_eq!(sender, from);
+            let request = v1_5::Message::from_data(None, &input[4..len]).unwrap();
+            assert_eq!(request.payload[5], command);
+            let mut payload = vec![0x81, 0x1c, 0, 0x20, request.payload[4], command, 0];
+            payload[2] = checksum::Checksum::from_iter(payload[..2].iter().copied());
+            payload.extend_from_slice(body);
+            payload.push(checksum::Checksum::from_iter(payload[3..].iter().copied()));
+            let response = v1_5::Message {
+                auth_type: AuthType::None,
+                session_sequence_number: 0,
+                session_id: if command == 0x3a { session_id } else { 0 },
+                payload,
+            };
+            let wire = RmcpHeader::new_ipmi()
+                .write(|buffer| response.write_data(None, buffer))
+                .unwrap();
+            peer.send_to(&wire, from).unwrap();
+        }
+        from
+    }
+
+    fn expect_close_session(
+        peer: &UdpSocket,
+        expected_from: std::net::SocketAddr,
+        session_id: u32,
+    ) {
+        let mut input = [0; 1024];
+        let (len, from) = peer.recv_from(&mut input).unwrap();
+        assert_eq!(from, expected_from);
+        let request = v1_5::Message::from_data(None, &input[4..len]).unwrap();
+        assert_eq!(request.session_id, session_id);
+        assert_eq!(request.payload[5], 0x3c);
+        assert_eq!(&request.payload[6..10], &session_id.to_le_bytes());
+        let mut payload = vec![0x81, 0x1c, 0, 0x20, request.payload[4], 0x3c, 0];
+        payload[2] = checksum::Checksum::from_iter(payload[..2].iter().copied());
+        payload.push(checksum::Checksum::from_iter(payload[3..].iter().copied()));
+        let response = v1_5::Message {
+            auth_type: AuthType::None,
+            session_sequence_number: 1,
+            session_id,
+            payload,
+        };
+        let wire = RmcpHeader::new_ipmi()
+            .write(|buffer| response.write_data(None, buffer))
+            .unwrap();
+        peer.send_to(&wire, from).unwrap();
+    }
+
+    let peer = UdpSocket::bind("[::1]:0").unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let address = peer.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let first = serve_v15_activation(&peer, 0x1234);
+        expect_close_session(&peer, first, 0x1234);
+        let second = serve_v15_activation(&peer, 0x5678);
+        assert_ne!(first, second);
+        expect_close_session(&peer, second, 0x5678);
+    });
+
+    let mut rmcp = Rmcp::new(address, Duration::from_secs(1)).unwrap();
+    rmcp.activate(false, None, None).unwrap();
+    assert!(rmcp.is_active());
+
+    assert!(matches!(
+        rmcp.activate_with_cipher_suite(CipherSuite::Id16, None, None),
+        Err(ActivationError::UnsupportedCipherSuite(CipherSuite::Id16))
+    ));
+    assert!(rmcp.is_active());
+
+    rmcp.activate(false, None, None).unwrap();
+    assert!(rmcp.is_active());
+
+    rmcp.deactivate().unwrap();
+    assert!(!rmcp.is_active());
+    server.join().unwrap();
+}

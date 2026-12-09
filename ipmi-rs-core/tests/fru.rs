@@ -228,8 +228,8 @@ fn dc_output_multirecord_is_decoded_without_losing_wire_payload() {
 
 fn locator(id: u8, device_type: u8, modifier: u8, physical: bool) -> Record {
     let mut data = vec![0x40, id, 0x08, 0, 0, device_type, modifier, 7, 1, 0, 0xc0];
-    if physical {
-        data[1] |= 0x80;
+    if !physical {
+        data[2] |= 0x80;
     }
     let mut record = vec![0, 0, 0x51, 0x11, data.len() as u8];
     record.extend(data);

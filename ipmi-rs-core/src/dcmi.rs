@@ -6,7 +6,7 @@
 
 use crate::connection::{IpmiCommand, Message, NetFn};
 
-const NETFN: NetFn = NetFn::Reserved(0x2c);
+const NETFN: NetFn = NetFn::GroupExtension;
 const GROUP: u8 = 0xdc;
 const STRING_CHUNK: usize = 16;
 const MAX_STRING: usize = 64;

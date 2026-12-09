@@ -10,7 +10,7 @@ use crate::{
     connection::{IpmiCommand, Message, NetFn},
 };
 
-const NETFN: NetFn = NetFn::Reserved(0x2e);
+const NETFN: NetFn = NetFn::OemGroup;
 const IANA: [u8; 3] = [0x57, 0x01, 0x00];
 
 fn request(command: u8, data: &[u8]) -> Message {

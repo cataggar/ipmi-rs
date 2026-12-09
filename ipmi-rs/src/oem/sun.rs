@@ -21,7 +21,7 @@ pub use ipmi_rs_core::oem::sun::{GetVersion, Version, VersionError};
 use super::{OemCommand, OemError};
 use crate::{Ipmi, IpmiError};
 
-const NETFN: NetFn = NetFn::Reserved(0x2e);
+const NETFN: NetFn = NetFn::OemGroup;
 const MAX_REPLY: usize = 1033; // core-tunnel header (9) + 1024 data
 const MAX_FILE: usize = 1024 * 1024;
 

@@ -50,7 +50,7 @@ fn extension_replies_and_errors_traverse_public_ipmi_api() {
     let mut ipmi = Ipmi::new(Mock {
         reply: Some(vec![0, 3, 0x21, 0x10, 0, 0x21, 15, 2]),
         sends: 0,
-        response_netfn: NetFn::Reserved(0x2c),
+        response_netfn: NetFn::GroupExtension,
     });
     let caps = ipmi.send_recv(vita::GetVitaCapabilities).unwrap();
     assert_eq!(caps.require_supported().unwrap().fru_id, 2);
@@ -61,12 +61,12 @@ fn extension_replies_and_errors_traverse_public_ipmi_api() {
     assert!(matches!(
         ipmi.send_recv(picmg::GetPicmgPolicy { fru_id: 2 }),
         Err(IpmiError::UnexpectedResponse {
-            netfn_sent: NetFn::Reserved(0x2c),
+            netfn_sent: NetFn::GroupExtension,
             netfn_recvd: NetFn::Reserved(0x31),
             ..
         })
     ));
-    ipmi.inner_mut().response_netfn = NetFn::Reserved(0x2c);
+    ipmi.inner_mut().response_netfn = NetFn::GroupExtension;
 
     ipmi.inner_mut().reply = Some(vec![0, 0]);
     assert!(matches!(
@@ -104,7 +104,7 @@ fn an_ambiguous_activation_result_is_not_retried() {
     let mut ipmi = Ipmi::new(Mock {
         reply: None,
         sends: 0,
-        response_netfn: NetFn::Reserved(0x2c),
+        response_netfn: NetFn::GroupExtension,
     });
     assert!(matches!(
         ipmi.send_recv(picmg::SetPicmgActivation {
@@ -121,7 +121,7 @@ fn fru_control_with_trailing_ack_data_is_not_reported_as_failed_or_retried() {
     let mut ipmi = Ipmi::new(Mock {
         reply: Some(vec![0, 0, 0x01, 0x44]),
         sends: 0,
-        response_netfn: NetFn::Reserved(0x2c),
+        response_netfn: NetFn::GroupExtension,
     });
     assert_eq!(
         ipmi.send_recv(picmg::PicmgFruControl {

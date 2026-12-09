@@ -4,6 +4,7 @@
 use std::{
     io::ErrorKind,
     net::{SocketAddr, ToSocketAddrs, UdpSocket},
+    num::NonZeroU32,
     time::{Duration, Instant},
 };
 
@@ -99,6 +100,14 @@ pub enum Active {
 pub(super) struct RmcpWithState<T>(T);
 
 impl RmcpWithState<Active> {
+    /// The session ID of the active session.
+    pub(super) fn session_id(&self) -> Option<NonZeroU32> {
+        match &self.0 {
+            Active::V1_5(state) => state.session_id(),
+            Active::V2_0(state) => Some(state.session_id()),
+        }
+    }
+
     pub(super) fn is_rmcp_plus(&self) -> bool {
         matches!(self.state(), Active::V2_0(_))
     }

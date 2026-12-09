@@ -237,6 +237,10 @@ pub struct State {
 }
 
 impl State {
+    pub(crate) fn session_id(&self) -> NonZeroU32 {
+        self.session_id
+    }
+
     fn send_handshake(
         socket: &mut RmcpIpmiSocket,
         ty: PayloadType,

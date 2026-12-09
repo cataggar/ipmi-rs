@@ -4,7 +4,6 @@ pub use full_sensor_record::{FullSensorRecord, ThresholdValueError};
 mod compact_sensor_record;
 mod event_only_sensor_record;
 mod fru_device_locator;
-pub use fru_device_locator::{FruDevice, FruDeviceLocator};
 mod generic_device_locator;
 mod mc_device_locator;
 
@@ -12,6 +11,9 @@ pub mod traits;
 pub use traits::*;
 
 pub use compact_sensor_record::CompactSensorRecord;
+pub use fru_device_locator::{
+    FruDevice, FruDeviceLocator, FruRecordKey, LogicalFruDevice, PhysicalFruDevice,
+};
 pub use generic_device_locator::GenericDeviceLocator;
 
 use nonmax::NonMaxU8;
