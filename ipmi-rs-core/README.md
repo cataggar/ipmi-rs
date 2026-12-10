@@ -258,8 +258,12 @@ current-session, slot-index, handle, and session-ID lookups via
 serial/modem transport metadata. For channel cipher discovery (App `0x54`)
 across IPMI and SOL payloads,
 `app::auth::{GetChannelCipherSuites, CipherSuitePayload, CipherSuiteRecord}`
-and `ChannelCipherSuites::parse_records` provide fallible decoding of both
-standard (`0xC0`) and OEM (`0xC1`, 24-bit IANA) cipher-suite records.
+and `ChannelCipherSuites::parse_records` provide fallible decoding of
+variable-length standard (`0xC0`) and OEM (`0xC1`, 24-bit IANA) cipher-suite
+records (IPMI v2.0 Revision 1.1, §22.15, Table 22-18), preserving multiple
+integrity and confidentiality algorithms per record (`CipherSuiteRecord::algorithms()`
+returns `Some([auth, integ, conf])` only when a record advertises an exact single
+triple).
 
 `app::tyan_tsol` separately models Tyan's IPMI 1.5 OEM NetFn 0x30
 start (0x06), stop (0x02), and keystroke (0x03) commands. A `TsolEndpoint`

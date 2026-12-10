@@ -27,6 +27,14 @@ To cut a new `k`-branch tag:
 
 # Unreleased
 
+## `ipmi-rs`
+* `CipherSuitePolicy::BestAvailable` now skips non-3/17 standard and OEM multi-algorithm cipher-suite records while still failing closed with `CipherSuiteListError::MismatchedAlgorithms` if a standard Suite 3 or Suite 17 record advertises multiple or non-matching algorithms. ([#76])
+
+## `ipmi-rs-core`
+* BREAKING: `CipherSuiteRecord` now stores `integrity: Vec<u8>` and `confidentiality: Vec<u8>` (dropping `Copy`), and `CipherSuiteRecord::algorithms()` now returns `Option<[u8; 3]>` (`Some` only for an exact single integrity/confidentiality triple) to parse variable-length multi-algorithm standard (`0xC0`) and OEM (`0xC1`) cipher-suite records per IPMI v2.0 Revision 1.1 (§22.15, Table 22-18). `ChannelCipherSuites::parse_full_data` now also skips multi-algorithm and non-matching standard records, yielding only known standard suites whose single algorithm triple matches their definition. ([#76])
+
+[#76]: https://github.com/cataggar/ipmi-rs/issues/76
+
 # [0.6.0-k.2](https://github.com/cataggar/ipmi-rs/tree/v0.6.0-k.2)
 
 * Merge 7 upstream commits from [`datdenkikniet/ipmi-rs`](https://github.com/datdenkikniet/ipmi-rs) (`2f7ab88..bcaf147`) into `k` and reconcile overlaps across group-extension/OEM `NetFn` variants, session privilege elevation, session close/deactivation, and FRU locator tests. ([#70])

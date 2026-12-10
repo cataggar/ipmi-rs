@@ -982,8 +982,9 @@ and `rmcp.channel_cipher_suites(channel, CipherSuitePayload::Ipmi)` (or
 `CipherSuitePayload::Sol`) query App `0x38` and paged App `0x54` sessionlessly
 (`AuthType::None`, session ID `0`) without credentials, without opening a BMC
 session, and without requiring an ASF Presence Ping, returning typed
-`ChannelAuthenticationCapabilities` and standard/OEM `CipherSuiteRecord`
-entries. Pre-session responses are **unauthenticated**, so treat discovered
+`ChannelAuthenticationCapabilities` and variable-length standard/OEM
+`CipherSuiteRecord` entries (including multi-algorithm integrity and
+confidentiality lists per IPMI v2.0 Table 22-18). Pre-session responses are **unauthenticated**, so treat discovered
 capabilities as advisory until an authenticated session is established.
 
 For **post-login active privilege elevation**, when the requested privilege
