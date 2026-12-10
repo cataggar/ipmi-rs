@@ -27,20 +27,25 @@ To cut a new `k`-branch tag:
 
 # Unreleased
 
+# [0.6.0-k.3](https://github.com/cataggar/ipmi-rs/tree/v0.6.0-k.3)
+
+* Clarify consumer-facing `BREAKING:` notes under `0.6.0-k.2` in `CHANGELOG-k.md`. ([#81])
+
 ## `ipmi-rs`
-* Detect direct 4-byte `CloseSession::by_id` (App `0x3C`, IPMI v2.0 Revision 1.1, §22.19) requests targeting the active `Rmcp` session across `send`/`recv`/`send_recv`/`send_recv_deadline`: retire `Rmcp`'s active state on success (`cc == 0`) or ambiguous post-send failure so `Drop` does not send a duplicate `Close Session` and subsequent `deactivate()` returns `DeactivationError::NotActive`, while keeping the session active and healthy when rejected (e.g. `0x87`/`0xD4`) or when closing a different session ID or handle. ([#79])
-* Re-export `RequestedPrivilegeLevel` and `ReservedCallbackPrivilegeError` from `ipmi_rs::rmcp` and update internal RMCP and Tyan TSOL `SetSessionPrivilegeLevel` requests accordingly. ([#78])
-* `Rmcp::channel_cipher_suites` and `CipherSuitePolicy::BestAvailable` now accept full 64-page (`0x00..=0x3F`, `1024`-byte) cipher-suite lists ending on a complete record boundary per IPMI v2.0 Revision 1.1 (§22.15, Table 22-17), fail closed with `IncompleteRecord` if byte `1024` cuts off mid-record, and reset the pre-session IPMB sequence budget before `BestAvailable` discovery so `Get Channel Authentication Capabilities` (`0x38`) no longer exhausts sequence `63` on page `0x3F`. ([#77])
-* `CipherSuitePolicy::BestAvailable` now skips non-3/17 standard and OEM multi-algorithm cipher-suite records while still failing closed with `CipherSuiteListError::MismatchedAlgorithms` if a standard Suite 3 or Suite 17 record advertises multiple or non-matching algorithms. ([#76])
+* Detect direct 4-byte `CloseSession::by_id` (App `0x3C`, IPMI v2.0 Revision 1.1, §22.19) requests targeting BMC LUN 0 for the active `Rmcp` session across `send`/`recv`/`send_recv`/`send_recv_deadline`: retire `Rmcp`'s active state on success (`cc == 0`) or ambiguous post-send failure so `Drop` does not send a duplicate `Close Session` and subsequent `deactivate()` returns `DeactivationError::NotActive`, while keeping the session active and healthy when rejected (e.g. `0x87`/`0xD4`) or when closing a different session ID or handle. ([#85])
+* Re-export `RequestedPrivilegeLevel` and `ReservedCallbackPrivilegeError` from `ipmi_rs::rmcp` and update internal RMCP and Tyan TSOL `SetSessionPrivilegeLevel` requests accordingly. ([#84])
+* `Rmcp::channel_cipher_suites` and `CipherSuitePolicy::BestAvailable` now accept full 64-page (`0x00..=0x3F`, `1024`-byte) cipher-suite lists ending on a complete record boundary per IPMI v2.0 Revision 1.1 (§22.15, Table 22-17), fail closed with `IncompleteRecord` if byte `1024` cuts off mid-record, and reset the pre-session IPMB sequence budget before `BestAvailable` discovery so `Get Channel Authentication Capabilities` (`0x38`) no longer exhausts sequence `63` on page `0x3F`. ([#83])
+* `CipherSuitePolicy::BestAvailable` now skips non-3/17 standard and OEM multi-algorithm cipher-suite records while still failing closed with `CipherSuiteListError::MismatchedAlgorithms` if a standard Suite 3 or Suite 17 record advertises multiple or non-matching algorithms. ([#82])
 
 ## `ipmi-rs-core`
-* BREAKING: `SetSessionPrivilegeLevel` (App `0x3B`) now takes `RequestedPrivilegeLevel` (`Present` `0x00` via `SetSessionPrivilegeLevel::present()`, and `User`/`Operator`/`Administrator`/`OemProprietary` `0x02`–`0x05`) instead of `PrivilegeLevel`, making reserved request value `0x01` (`Callback`) unrepresentable per IPMI v2.0 Revision 1.1 (§22.18, Table 22-23). Adds `RequestedPrivilegeLevel`, `ReservedCallbackPrivilegeError` (for `TryFrom<PrivilegeLevel>`), and `SetSessionPrivilegeLevel::{new, present}` while keeping `IpmiCommand::Output = PrivilegeLevel` so responses on `Callback` sessions still parse cleanly. ([#78])
-* BREAKING: `CipherSuiteRecord` now stores `integrity: Vec<u8>` and `confidentiality: Vec<u8>` (dropping `Copy`), and `CipherSuiteRecord::algorithms()` now returns `Option<[u8; 3]>` (`Some` only for an exact single integrity/confidentiality triple) to parse variable-length multi-algorithm standard (`0xC0`) and OEM (`0xC1`) cipher-suite records per IPMI v2.0 Revision 1.1 (§22.15, Table 22-18). `ChannelCipherSuites::parse_full_data` now also skips multi-algorithm and non-matching standard records, yielding only known standard suites whose single algorithm triple matches their definition. ([#76])
+* BREAKING: `SetSessionPrivilegeLevel` (App `0x3B`) now takes `RequestedPrivilegeLevel` (`Present` `0x00` via `SetSessionPrivilegeLevel::present()`, and `User`/`Operator`/`Administrator`/`OemProprietary` `0x02`–`0x05`) instead of `PrivilegeLevel`, making reserved request value `0x01` (`Callback`) unrepresentable per IPMI v2.0 Revision 1.1 (§22.18, Table 22-23). Adds `RequestedPrivilegeLevel`, `ReservedCallbackPrivilegeError` (for `TryFrom<PrivilegeLevel>`), and `SetSessionPrivilegeLevel::{new, present}` while keeping `IpmiCommand::Output = PrivilegeLevel` so responses on `Callback` sessions still parse cleanly. ([#84])
+* BREAKING: `CipherSuiteRecord` now stores `integrity: Vec<u8>` and `confidentiality: Vec<u8>` (dropping `Copy`), and `CipherSuiteRecord::algorithms()` now returns `Option<[u8; 3]>` (`Some` only for an exact single integrity/confidentiality triple) to parse variable-length multi-algorithm standard (`0xC0`) and OEM (`0xC1`) cipher-suite records per IPMI v2.0 Revision 1.1 (§22.15, Table 22-18). `ChannelCipherSuites::parse_full_data` now also skips multi-algorithm and non-matching standard records, yielding only known standard suites whose single algorithm triple matches their definition. ([#82])
 
-[#76]: https://github.com/cataggar/ipmi-rs/issues/76
-[#77]: https://github.com/cataggar/ipmi-rs/issues/77
-[#78]: https://github.com/cataggar/ipmi-rs/issues/78
-[#79]: https://github.com/cataggar/ipmi-rs/issues/79
+[#81]: https://github.com/cataggar/ipmi-rs/pull/81
+[#82]: https://github.com/cataggar/ipmi-rs/pull/82
+[#83]: https://github.com/cataggar/ipmi-rs/pull/83
+[#84]: https://github.com/cataggar/ipmi-rs/pull/84
+[#85]: https://github.com/cataggar/ipmi-rs/pull/85
 
 # [0.6.0-k.2](https://github.com/cataggar/ipmi-rs/tree/v0.6.0-k.2)
 
