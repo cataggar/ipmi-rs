@@ -205,6 +205,7 @@ fn mock_bmc(
             let (probe, peer) = recv(&socket);
             let req = v1_5::Message::from_data(None, &probe[4..]).unwrap();
             assert_eq!(req.payload[5], 0x54);
+            assert_eq!(req.payload[4] >> 2, index as u8);
             assert_eq!(&req.payload[6..9], &[0x0e, 0, 0x80 | index as u8]);
             if probe_error {
                 send_ipmi(&socket, peer, &probe, &[], 0xc1);
@@ -215,9 +216,11 @@ fn mock_bmc(
             response.extend_from_slice(page);
             send_ipmi(&socket, peer, &probe, &response, 0);
         }
-        if records.is_empty() || records.len() % 16 == 0 {
+        if records.is_empty() || (records.len() % 16 == 0 && records.len() < 1024) {
             let (probe, peer) = recv(&socket);
             let req = v1_5::Message::from_data(None, &probe[4..]).unwrap();
+            assert_eq!(req.payload[5], 0x54);
+            assert_eq!(req.payload[4] >> 2, (records.len() / 16) as u8);
             assert_eq!(
                 &req.payload[6..9],
                 &[0x0e, 0, 0x80 | (records.len() / 16) as u8]
@@ -384,6 +387,82 @@ fn exercise(
     }
     server.join().unwrap();
     result
+}
+
+#[test]
+fn best_available_supports_full_64_page_lists_and_rejects_truncation_at_byte_1024() {
+    // 1. 1008-byte list (63 full pages ending in Suite 17 + empty page 0x3F).
+    let mut records_1008 = Vec::with_capacity(1008);
+    for id in 0..121u8 {
+        records_1008.extend_from_slice(&[0xc1, id, 0x47, 0x1a, 0x00, 0x03, 0x44, 0x81]);
+    }
+    for _ in 0..7 {
+        records_1008.extend_from_slice(THREE);
+    }
+    records_1008.extend_from_slice(SEVENTEEN);
+    assert_eq!(records_1008.len(), 1008);
+
+    // 2. 1024-byte list (64 full pages 0x00..=0x3F ending on a complete Suite 17 record).
+    let mut records_1024 = Vec::with_capacity(1024);
+    for id in 0..123u8 {
+        records_1024.extend_from_slice(&[0xc1, id, 0x47, 0x1a, 0x00, 0x03, 0x44, 0x81]);
+    }
+    for _ in 0..7 {
+        records_1024.extend_from_slice(THREE);
+    }
+    records_1024.extend_from_slice(SEVENTEEN);
+    assert_eq!(records_1024.len(), 1024);
+
+    // 3. 1024-byte list truncated mid-record at byte 1024.
+    let mut truncated_1024 = Vec::with_capacity(1024);
+    for _ in 0..204 {
+        truncated_1024.extend_from_slice(THREE);
+    }
+    truncated_1024.extend_from_slice(&[0xc0, 17, 0x03, 0x44]);
+    assert_eq!(truncated_1024.len(), 1024);
+
+    for &provider in CryptoProvider::enabled_for_tests() {
+        assert!(exercise(
+            provider,
+            CipherSuitePolicy::BestAvailable,
+            Some(records_1008.clone()),
+            false,
+            PrivilegeLevel::User,
+            Some(CipherSuite::Id17),
+            OpenReply::Valid,
+        )
+        .is_ok());
+
+        assert!(exercise(
+            provider,
+            CipherSuitePolicy::BestAvailable,
+            Some(records_1024.clone()),
+            false,
+            PrivilegeLevel::User,
+            Some(CipherSuite::Id17),
+            OpenReply::Valid,
+        )
+        .is_ok());
+
+        let truncated = exercise(
+            provider,
+            CipherSuitePolicy::BestAvailable,
+            Some(truncated_1024.clone()),
+            false,
+            PrivilegeLevel::User,
+            None,
+            OpenReply::Valid,
+        );
+        assert!(
+            matches!(
+                truncated,
+                Err(ActivationError::InvalidCipherSuiteList(
+                    CipherSuiteListError::IncompleteRecord
+                ))
+            ),
+            "expected IncompleteRecord for 1024-byte mid-record truncation, got {truncated:?}"
+        );
+    }
 }
 
 #[test]

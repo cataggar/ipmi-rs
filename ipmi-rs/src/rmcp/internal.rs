@@ -24,8 +24,8 @@ use super::{
     socket::{count_unrelated, recv_datagram, TransportPolicy},
     v1_5::State as V1_5State,
     v2_0::State as V2_0State,
-    ASFMessage, ASFMessageType, ActivationError, CipherSuiteListError, CipherSuitePolicy,
-    RmcpHeader, RmcpIpmiError, RmcpIpmiReceiveError, RmcpIpmiSendError, RmcpType, SessionConfig,
+    ASFMessage, ASFMessageType, ActivationError, CipherSuitePolicy, RmcpHeader, RmcpIpmiError,
+    RmcpIpmiReceiveError, RmcpIpmiSendError, RmcpType, SessionConfig,
 };
 
 pub(super) const CLEANUP_WAIT: Duration = Duration::from_millis(250);
@@ -411,6 +411,11 @@ impl RmcpWithState<Inactive> {
             let suite = match suite_policy {
                 Some(CipherSuitePolicy::Exact(suite)) => suite,
                 Some(CipherSuitePolicy::BestAvailable) => {
+                    // GetChannelAuthenticationCapabilities (0x38) has already completed with no
+                    // pending request. Reset the pre-session IPMB sequence state so all 64
+                    // six-bit sequences are available for list indices 0x00..=0x3F
+                    // (IPMI v2.0 Revision 1.1, §22.15, Table 22-17).
+                    ipmi.inner_mut().reset_presession_ipmb_sequences();
                     let mut records = Vec::new();
                     for index in 0..64 {
                         let block = ipmi
@@ -423,11 +428,6 @@ impl RmcpWithState<Inactive> {
                         records.extend_from_slice(&block);
                         if last_page {
                             break;
-                        }
-                        if index == 63 {
-                            return Err(ActivationError::InvalidCipherSuiteList(
-                                CipherSuiteListError::IncompleteList,
-                            ));
                         }
                     }
                     super::cipher_policy::select_best(&records)

@@ -960,7 +960,9 @@ fn activate(connection: &mut Rmcp, password: &[u8], kg: &[u8]) -> Result<(), Act
 ```
 
 `BestAvailable` queries the current channel's IPMI cipher-suite records
-before opening a session. It chooses suite 17 if advertised, otherwise suite 3
+(up to all 64 protocol pages / `1024` bytes, list indices `0x00..=0x3F` per
+IPMI v2.0 Revision 1.1, §22.15, Table 22-17) before opening a session. It
+chooses suite 17 if advertised, otherwise suite 3
 if advertised. A failed/incomplete query, an unsupported list, a malformed
 record, or a peer-negotiated privilege/algorithm mismatch **fails activation**:
 it never guesses suite 3 or falls back to IPMI 1.5. The advertisement is
@@ -979,7 +981,8 @@ Callers remain responsible for protecting and clearing their own input buffers.
 
 For **pre-session discovery**, `rmcp.channel_authentication_capabilities(channel, privilege)`
 and `rmcp.channel_cipher_suites(channel, CipherSuitePayload::Ipmi)` (or
-`CipherSuitePayload::Sol`) query App `0x38` and paged App `0x54` sessionlessly
+`CipherSuitePayload::Sol`) query App `0x38` and paged App `0x54` (up to all 64
+protocol pages / `1024` bytes, list indices `0x00..=0x3F`) sessionlessly
 (`AuthType::None`, session ID `0`) without credentials, without opening a BMC
 session, and without requiring an ASF Presence Ping, returning typed
 `ChannelAuthenticationCapabilities` and variable-length standard/OEM
