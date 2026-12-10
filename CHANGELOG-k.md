@@ -30,7 +30,7 @@ To cut a new `k`-branch tag:
 # [0.6.0-k.2](https://github.com/cataggar/ipmi-rs/tree/v0.6.0-k.2)
 
 * Merge 7 upstream commits from [`datdenkikniet/ipmi-rs`](https://github.com/datdenkikniet/ipmi-rs) (`2f7ab88..bcaf147`) into `k` and reconcile overlaps across group-extension/OEM `NetFn` variants, session privilege elevation, session close/deactivation, and FRU locator tests. ([#70])
-* Add `CHANGELOG-k.md` with `k`-branch release history and `v{version}-k.{counter}` tagging instructions.
+* Add `CHANGELOG-k.md` with `k`-branch release history and `v{version}-k.{counter}` tagging instructions. ([#75])
 
 ## `ipmi-rs`
 * Harden `Rmcp::deactivate` and `Rmcp::close`, plus bounded `Drop` and re-activation session teardown using a reserved IPMB teardown sequence and BMC-reset health tracking. ([#70], [#74])
@@ -46,6 +46,7 @@ To cut a new `k`-branch tag:
 
 [#70]: https://github.com/cataggar/ipmi-rs/pull/70
 [#74]: https://github.com/cataggar/ipmi-rs/pull/74
+[#75]: https://github.com/cataggar/ipmi-rs/pull/75
 
 # [0.6.0-k.1](https://github.com/cataggar/ipmi-rs/tree/v0.6.0-k.1)
 
