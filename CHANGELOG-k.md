@@ -33,15 +33,15 @@ To cut a new `k`-branch tag:
 * Add `CHANGELOG-k.md` with `k`-branch release history and `v{version}-k.{counter}` tagging instructions. ([#75])
 
 ## `ipmi-rs`
-* Harden `Rmcp::deactivate` and `Rmcp::close`, plus bounded `Drop` and re-activation session teardown using a reserved IPMB teardown sequence and BMC-reset health tracking. ([#70], [#74])
+* BREAKING: `Rmcp` activation now automatically sends `Set Session Privilege Level` (`0x3B`) after RMCP+ `RAKP 4` and IPMI 1.5 `Activate Session` when requested privilege exceeds `User`, and can fail with `ActivationError::SetSessionPrivilegeLevel` or `ActivationError::SessionPrivilegeLevelMismatch` (closing the newly opened BMC session on failure or mismatch). ([#74])
+* BREAKING: `Drop` on `Rmcp` now sends a bounded best-effort `Close Session` (`0x3C`) for active healthy sessions; callers closing the current session should call `Rmcp::deactivate()` (or `Rmcp::close()`) rather than sending a raw `CloseSession` directly. Also harden `Rmcp::deactivate` and `Rmcp::close`, plus bounded re-activation teardown using a reserved IPMB teardown sequence and BMC-reset health tracking. ([#70], [#74])
 * Add credential-free pre-session `Rmcp::channel_authentication_capabilities` and `Rmcp::channel_cipher_suites` discovery helpers. ([#74])
-* Automatically elevate active session privilege above `User` via `SetSessionPrivilegeLevel` after RMCP+ `RAKP 4` and IPMI 1.5 `Activate Session`, closing the newly opened BMC session on failure or privilege mismatch. ([#74])
 
 ## `ipmi-rs-core`
 * BREAKING: Adopt `NetFn::GroupExtension` (`0x2C`/`0x2D`) and `NetFn::OemGroup` (`0x2E`/`0x2F`) across DCMI, HPM.1, PICMG/VITA group extensions, Intel Node Manager, and Sun ILOM while keeping vendor-specific `0x30..=0x3F` on `NetFn::Reserved`. ([#70])
+* BREAKING: `SetSessionPrivilegeLevel` (App `0x3B`) renamed field `privilege` to `privilege_level` and renamed `SetSessionPrivilegeError` to `SetSessionPrivilegeLevelError` (replacing `InvalidLength`/`InvalidPrivilege` with `NotEnoughData`, `UnexpectedResponseLength`, and `InvalidLevel`, and adding typed `0x80`–`0x82` completion errors). ([#70], [#74])
 * Fix `FruDeviceLocator` logical/physical flag decoding (`byte 2, bit 7`), channel upper-nibble extraction, minimum 11-byte payload validation, and re-export decoded public FRU locator types. ([#70])
 * Add `CloseSession` (App `0x3C`) with 4-byte session ID and 5-byte IPMI 2.0 session handle support and typed `0x87`/`0x88` completion errors, plus typed `GetSessionInfo` (App `0x3D`). ([#70], [#74])
-* Add `SetSessionPrivilegeLevel` (App `0x3B`) with typed `0x80`–`0x82` completion errors and tightened response validation. ([#70], [#74])
 * Add `CipherSuitePayload` (`Ipmi`/`Sol`), `CipherSuiteRecord`, and fallible `ChannelCipherSuites::parse_records` for standard (`0xC0`) and OEM (`0xC1`) cipher-suite records. ([#74])
 
 [#70]: https://github.com/cataggar/ipmi-rs/pull/70
