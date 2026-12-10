@@ -332,10 +332,18 @@ pub enum DeactivationError {
 /// An RMCP connection to a BMC.
 ///
 /// Call [`Rmcp::deactivate`] (or [`Rmcp::close`]) to explicitly send
-/// `Close Session` (App `0x3C`) and inspect any remote close error. Dropping an
-/// active [`Rmcp`] or re-activating an already active connection also performs
-/// bounded (250 ms) best-effort `Close Session` cleanup when the session has
-/// not already been terminated by a BMC reset (`ColdReset` / `WarmReset`).
+/// `Close Session` (App `0x3C`, IPMI v2.0 Revision 1.1, §22.19) and inspect
+/// any remote close error. Sending a direct 4-byte [`CloseSession::by_id`]
+/// matching the active session ID also retires `Rmcp`'s active state on
+/// success or ambiguous post-send failure so `Drop` does not send a duplicate
+/// `Close Session`. A 5-byte handle-based [`CloseSession::by_handle`] cannot
+/// be matched to the current session without `Get Session Info` because an
+/// administrator may be closing another session slot by handle, so closing the
+/// current session by handle without calling [`Rmcp::deactivate`] still
+/// triggers a `Drop` close. Dropping an active [`Rmcp`] or re-activating an
+/// already active connection also performs bounded (250 ms) best-effort
+/// `Close Session` cleanup when the session has not already been terminated by
+/// a BMC reset (`ColdReset` / `WarmReset`).
 #[derive(Debug)]
 pub struct Rmcp {
     unbound_state: RmcpWithState<Unbound>,
@@ -383,8 +391,19 @@ impl Rmcp {
             .and_then(RmcpWithState::active_privilege)
     }
 
-    /// Close the active IPMI session (App `0x3C`) so the BMC can release its slot,
-    /// and clear local session state and keys.
+    /// Close the active IPMI session (App `0x3C`, IPMI v2.0 Revision 1.1, §22.19)
+    /// so the BMC can release its slot, and clear local session state and keys.
+    ///
+    /// Callers closing the current connection should prefer this method (or
+    /// [`Self::close`]) over sending [`CloseSession`] directly. A direct 4-byte
+    /// [`CloseSession::by_id`] matching the active session ID automatically
+    /// retires local active state on success or ambiguous post-send failure, so
+    /// a subsequent `deactivate()` returns
+    /// [`Err(DeactivationError::NotActive)`](DeactivationError::NotActive) and
+    /// `Drop` sends no duplicate close; 5-byte handle-based
+    /// [`CloseSession::by_handle`] is not matched to the current session
+    /// without `Get Session Info` because an administrator may be closing
+    /// another session slot by handle.
     ///
     /// Returns [`Err(DeactivationError::NotActive)`](DeactivationError::NotActive)
     /// when no session is currently active. If the session was already terminated
@@ -398,7 +417,9 @@ impl Rmcp {
         };
 
         if !active.is_healthy() {
-            log::debug!("Not closing the IPMI session: session was terminated by a BMC reset");
+            log::debug!(
+                "Not closing the IPMI session: session is already closing or was terminated by a BMC reset"
+            );
             return Ok(());
         }
 
@@ -544,6 +565,16 @@ impl Rmcp {
         self.active_state = Some(activated);
         Ok(())
     }
+
+    fn clear_if_session_closed(&mut self) {
+        if self
+            .active_state
+            .as_ref()
+            .is_some_and(RmcpWithState::is_session_closed)
+        {
+            self.active_state = None;
+        }
+    }
 }
 
 impl Drop for Rmcp {
@@ -563,15 +594,19 @@ impl IpmiConnection for Rmcp {
 
     fn send(&mut self, request: &mut crate::connection::Request) -> Result<(), Self::SendError> {
         let active = self.active_state.as_mut().ok_or(RmcpIpmiError::NotActive)?;
-        active.send(request)
+        let result = active.send(request);
+        self.clear_if_session_closed();
+        result
     }
 
     fn recv(&mut self) -> Result<crate::connection::Response, Self::RecvError> {
         let active = self.active_state.as_mut().ok_or(RmcpIpmiError::NotActive)?;
-        active.recv().map_err(|error| match error {
+        let result = active.recv().map_err(|error| match error {
             RmcpIpmiReceiveError::NoPendingRequest => RmcpIpmiError::Receive(error),
             _ => RmcpIpmiError::OutcomeUnknown(error),
-        })
+        });
+        self.clear_if_session_closed();
+        result
     }
 
     fn send_recv(
@@ -579,7 +614,9 @@ impl IpmiConnection for Rmcp {
         request: &mut crate::connection::Request,
     ) -> Result<crate::connection::Response, Self::Error> {
         let active = self.active_state.as_mut().ok_or(RmcpIpmiError::NotActive)?;
-        active.send_recv(request)
+        let result = active.send_recv(request);
+        self.clear_if_session_closed();
+        result
     }
 
     fn send_recv_deadline(
@@ -601,6 +638,7 @@ impl IpmiConnection for Rmcp {
             .begin_bounded(deadline, cancellation.clone());
         let result = active.send_recv(request);
         active.state_mut().socket_mut().end_bounded(previous);
+        self.clear_if_session_closed();
         result
     }
 

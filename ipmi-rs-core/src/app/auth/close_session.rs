@@ -10,7 +10,16 @@ use crate::connection::{CompletionErrorCode, IpmiCommand, Message, NetFn};
 /// Asks the BMC to close an active session so that it can release the slot. The
 /// session cannot be used after it has been closed.
 ///
-/// Reference: IPMI 2.0 Specification, section 22.19
+/// When closing the current `ipmi-rs` RMCP connection, prefer `Rmcp::deactivate()`
+/// (or `Rmcp::close()`). Sending a direct 4-byte [`CloseSession::by_id`] matching
+/// the active session ID retires `Rmcp`'s active state automatically on success or
+/// ambiguous post-send failure so `Drop` does not send a duplicate `Close Session`.
+/// A 5-byte handle-based [`CloseSession::by_handle`] cannot be matched to the
+/// current session without `Get Session Info` because an administrator may be
+/// closing another session slot by handle, so closing the current session by
+/// handle without calling `Rmcp::deactivate()` still triggers a `Drop` close.
+///
+/// Reference: IPMI v2.0 Revision 1.1, Section 22.19
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseSession {
     /// Close an active session by its 4-byte BMC-assigned session ID (non-zero).

@@ -915,3 +915,326 @@ fn deactivate_and_reactivate_close_previous_session_after_prechecks() {
     assert!(!rmcp.is_active());
     server.join().unwrap();
 }
+
+#[test]
+fn ipmi15_direct_close_session_tracks_own_session_and_skips_duplicate_drop() {
+    use crate::connection::{
+        Address, Channel, IpmbTarget, LogicalUnit, Request, RequestTargetAddress,
+    };
+    use std::num::{NonZeroU32, NonZeroU8};
+
+    let own_id = NonZeroU32::new(0x1234).unwrap();
+    let other_id = NonZeroU32::new(0x5678).unwrap();
+
+    // 1. Direct CloseSession::by_id(own_id) succeeding (send_recv and send_recv_deadline):
+    // clears active state, makes deactivate() return NotActive, and Drop sends no second close.
+    for use_deadline in [false, true] {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let address = peer.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            serve_ipmi15_handshake(&peer, own_id.get(), PrivilegeLevel::User);
+            let (close_req, from) = recv_v15_auth(&peer, own_id.get());
+            assert_eq!(close_req.payload[5], 0x3c);
+            assert_eq!(&close_req.payload[6..10], &own_id.get().to_le_bytes());
+            reply_v15_auth(&peer, from, own_id.get(), 1, &close_req, 0, &[]);
+            peer.set_read_timeout(Some(Duration::from_millis(120)))
+                .unwrap();
+            assert!(peer.recv_from(&mut [0u8; 1024]).is_err());
+        });
+
+        let mut rmcp = Rmcp::new(address, Duration::from_secs(2)).unwrap();
+        rmcp.activate_with_selection(
+            false,
+            None,
+            SessionConfig::new(Some("admin"), Some(&V15_PASSWORD))
+                .with_privilege(PrivilegeLevel::User),
+        )
+        .unwrap();
+
+        // Check target classification directly against the active IPMI 1.5 state.
+        let active = rmcp.active_state.as_ref().unwrap();
+        let bmc_own = Request::new(
+            CloseSession::by_id(own_id).into(),
+            RequestTargetAddress::Bmc(LogicalUnit::Zero),
+        );
+        let bmc_or_ipmb_own = Request::new(
+            CloseSession::by_id(own_id).into(),
+            RequestTargetAddress::BmcOrIpmb(Address(0x20), Channel::Primary, LogicalUnit::Zero),
+        );
+        let bridged_own = Request::new(
+            CloseSession::by_id(own_id).into(),
+            RequestTargetAddress::Bridged {
+                target: IpmbTarget::new(Address(0x22), Channel::new(6).unwrap(), LogicalUnit::Zero),
+                transit: None,
+            },
+        );
+        let bmc_other_addr = Request::new(
+            CloseSession::by_id(own_id).into(),
+            RequestTargetAddress::BmcOrIpmb(Address(0x22), Channel::Primary, LogicalUnit::Zero),
+        );
+        let handle_req = Request::new(
+            CloseSession::by_handle(NonZeroU8::new(1).unwrap()).into(),
+            RequestTargetAddress::Bmc(LogicalUnit::Zero),
+        );
+        let other_id_req = Request::new(
+            CloseSession::by_id(other_id).into(),
+            RequestTargetAddress::Bmc(LogicalUnit::Zero),
+        );
+        assert!(active.targets_own_close_session(&bmc_own));
+        assert!(active.targets_own_close_session(&bmc_or_ipmb_own));
+        assert!(!active.targets_own_close_session(&bridged_own));
+        assert!(!active.targets_own_close_session(&bmc_other_addr));
+        assert!(!active.targets_own_close_session(&handle_req));
+        assert!(!active.targets_own_close_session(&other_id_req));
+
+        if use_deadline {
+            let mut req = Request::new(
+                CloseSession::by_id(own_id).into(),
+                RequestTargetAddress::Bmc(LogicalUnit::Zero),
+            );
+            let token = rmcp.cancellation_token();
+            let resp = rmcp
+                .send_recv_deadline(&mut req, Instant::now() + Duration::from_secs(2), &token)
+                .unwrap();
+            assert_eq!(resp.cc(), 0);
+        } else {
+            Ipmi::new(&mut rmcp)
+                .send_recv(CloseSession::by_id(own_id))
+                .unwrap();
+        }
+        assert!(!rmcp.is_active());
+        assert_eq!(rmcp.active_privilege(), None);
+        assert!(matches!(
+            rmcp.deactivate(),
+            Err(DeactivationError::NotActive)
+        ));
+        let drop_start = Instant::now();
+        drop(rmcp);
+        assert!(drop_start.elapsed() < Duration::from_millis(100));
+        server.join().unwrap();
+    }
+
+    // 2. Direct CloseSession::by_id(own_id) timing out (ambiguous outcome):
+    // clears active state and Drop sends no duplicate close.
+    {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let address = peer.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            serve_ipmi15_handshake(&peer, own_id.get(), PrivilegeLevel::User);
+            let (close_req, _from) = recv_v15_auth(&peer, own_id.get());
+            assert_eq!(close_req.payload[5], 0x3c);
+            assert_eq!(&close_req.payload[6..10], &own_id.get().to_le_bytes());
+            peer.set_read_timeout(Some(Duration::from_millis(180)))
+                .unwrap();
+            assert!(peer.recv_from(&mut [0u8; 1024]).is_err());
+        });
+        let mut rmcp = Rmcp::new(address, Duration::from_millis(80)).unwrap();
+        rmcp.activate_with_selection(
+            false,
+            None,
+            SessionConfig::new(Some("admin"), Some(&V15_PASSWORD))
+                .with_privilege(PrivilegeLevel::User),
+        )
+        .unwrap();
+        assert!(matches!(
+            Ipmi::new(&mut rmcp).send_recv(CloseSession::by_id(own_id)),
+            Err(IpmiError::Connection(RmcpIpmiError::OutcomeUnknown(
+                RmcpIpmiReceiveError::Timeout
+            )))
+        ));
+        assert!(!rmcp.is_active());
+        assert!(matches!(
+            rmcp.deactivate(),
+            Err(DeactivationError::NotActive)
+        ));
+        let drop_start = Instant::now();
+        drop(rmcp);
+        assert!(drop_start.elapsed() < Duration::from_millis(100));
+        server.join().unwrap();
+    }
+
+    // 3. Direct CloseSession::by_id(own_id) rejected with 0x87 keeps session active & healthy.
+    {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let address = peer.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            serve_ipmi15_handshake(&peer, own_id.get(), PrivilegeLevel::User);
+            let (first_close, from) = recv_v15_auth(&peer, own_id.get());
+            assert_eq!(first_close.payload[5], 0x3c);
+            assert_eq!(&first_close.payload[6..10], &own_id.get().to_le_bytes());
+            reply_v15_auth(&peer, from, own_id.get(), 1, &first_close, 0x87, &[]);
+
+            let (second_close, from) = recv_v15_auth(&peer, own_id.get());
+            assert_eq!(second_close.payload[5], 0x3c);
+            assert_eq!(&second_close.payload[6..10], &own_id.get().to_le_bytes());
+            reply_v15_auth(&peer, from, own_id.get(), 2, &second_close, 0, &[]);
+        });
+        let mut rmcp = Rmcp::new(address, Duration::from_secs(2)).unwrap();
+        rmcp.activate_with_selection(
+            false,
+            None,
+            SessionConfig::new(Some("admin"), Some(&V15_PASSWORD))
+                .with_privilege(PrivilegeLevel::User),
+        )
+        .unwrap();
+        assert!(matches!(
+            Ipmi::new(&mut rmcp).send_recv(CloseSession::by_id(own_id)),
+            Err(IpmiError::Command {
+                error: CloseSessionError::InvalidSessionId,
+                ..
+            })
+        ));
+        assert!(rmcp.is_active());
+        rmcp.deactivate().unwrap();
+        assert!(!rmcp.is_active());
+        server.join().unwrap();
+    }
+
+    // 4. Direct CloseSession::by_id(other_id) and 5-byte CloseSession::by_handle keep session active.
+    for close_cmd in [
+        CloseSession::by_id(other_id),
+        CloseSession::by_handle(NonZeroU8::new(0x03).unwrap()),
+    ] {
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let address = peer.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            serve_ipmi15_handshake(&peer, own_id.get(), PrivilegeLevel::User);
+            let (other_close, from) = recv_v15_auth(&peer, own_id.get());
+            assert_eq!(other_close.payload[5], 0x3c);
+            reply_v15_auth(&peer, from, own_id.get(), 1, &other_close, 0, &[]);
+
+            let (own_close, from) = recv_v15_auth(&peer, own_id.get());
+            assert_eq!(own_close.payload[5], 0x3c);
+            assert_eq!(&own_close.payload[6..10], &own_id.get().to_le_bytes());
+            reply_v15_auth(&peer, from, own_id.get(), 2, &own_close, 0, &[]);
+        });
+        let mut rmcp = Rmcp::new(address, Duration::from_secs(2)).unwrap();
+        rmcp.activate_with_selection(
+            false,
+            None,
+            SessionConfig::new(Some("admin"), Some(&V15_PASSWORD))
+                .with_privilege(PrivilegeLevel::User),
+        )
+        .unwrap();
+        Ipmi::new(&mut rmcp).send_recv(close_cmd).unwrap();
+        assert!(rmcp.is_active());
+        rmcp.deactivate().unwrap();
+        assert!(!rmcp.is_active());
+        server.join().unwrap();
+    }
+
+    // 5. Split send() + recv() of CloseSession::by_id(own_id):
+    //    - cc == 0 clears active state and Drop sends nothing
+    //    - cc == 0x87 restores healthy active state so deactivate() sends CloseSession
+    //    - send() without recv() followed by Drop sends no duplicate CloseSession
+    {
+        // 5a: cc == 0
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let address = peer.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            serve_ipmi15_handshake(&peer, own_id.get(), PrivilegeLevel::User);
+            let (close_req, from) = recv_v15_auth(&peer, own_id.get());
+            assert_eq!(close_req.payload[5], 0x3c);
+            assert_eq!(&close_req.payload[6..10], &own_id.get().to_le_bytes());
+            reply_v15_auth(&peer, from, own_id.get(), 1, &close_req, 0, &[]);
+            peer.set_read_timeout(Some(Duration::from_millis(120)))
+                .unwrap();
+            assert!(peer.recv_from(&mut [0u8; 1024]).is_err());
+        });
+        let mut rmcp = Rmcp::new(address, Duration::from_secs(2)).unwrap();
+        rmcp.activate_with_selection(
+            false,
+            None,
+            SessionConfig::new(Some("admin"), Some(&V15_PASSWORD))
+                .with_privilege(PrivilegeLevel::User),
+        )
+        .unwrap();
+        let mut req = Request::new(
+            CloseSession::by_id(own_id).into(),
+            RequestTargetAddress::Bmc(LogicalUnit::Zero),
+        );
+        rmcp.send(&mut req).unwrap();
+        let resp = rmcp.recv().unwrap();
+        assert_eq!(resp.cc(), 0);
+        assert!(!rmcp.is_active());
+        assert!(matches!(
+            rmcp.deactivate(),
+            Err(DeactivationError::NotActive)
+        ));
+        let drop_start = Instant::now();
+        drop(rmcp);
+        assert!(drop_start.elapsed() < Duration::from_millis(100));
+        server.join().unwrap();
+
+        // 5b: cc == 0x87
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let address = peer.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            serve_ipmi15_handshake(&peer, own_id.get(), PrivilegeLevel::User);
+            let (first_close, from) = recv_v15_auth(&peer, own_id.get());
+            assert_eq!(first_close.payload[5], 0x3c);
+            reply_v15_auth(&peer, from, own_id.get(), 1, &first_close, 0x87, &[]);
+
+            let (second_close, from) = recv_v15_auth(&peer, own_id.get());
+            assert_eq!(second_close.payload[5], 0x3c);
+            assert_eq!(&second_close.payload[6..10], &own_id.get().to_le_bytes());
+            reply_v15_auth(&peer, from, own_id.get(), 2, &second_close, 0, &[]);
+        });
+        let mut rmcp = Rmcp::new(address, Duration::from_secs(2)).unwrap();
+        rmcp.activate_with_selection(
+            false,
+            None,
+            SessionConfig::new(Some("admin"), Some(&V15_PASSWORD))
+                .with_privilege(PrivilegeLevel::User),
+        )
+        .unwrap();
+        let mut req = Request::new(
+            CloseSession::by_id(own_id).into(),
+            RequestTargetAddress::Bmc(LogicalUnit::Zero),
+        );
+        rmcp.send(&mut req).unwrap();
+        let resp = rmcp.recv().unwrap();
+        assert_eq!(resp.cc(), 0x87);
+        assert!(rmcp.is_active());
+        rmcp.deactivate().unwrap();
+        assert!(!rmcp.is_active());
+        server.join().unwrap();
+
+        // 5c: send() without recv() followed by Drop sends no duplicate CloseSession
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let address = peer.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            serve_ipmi15_handshake(&peer, own_id.get(), PrivilegeLevel::User);
+            let (close_req, _from) = recv_v15_auth(&peer, own_id.get());
+            assert_eq!(close_req.payload[5], 0x3c);
+            assert_eq!(&close_req.payload[6..10], &own_id.get().to_le_bytes());
+            peer.set_read_timeout(Some(Duration::from_millis(120)))
+                .unwrap();
+            assert!(peer.recv_from(&mut [0u8; 1024]).is_err());
+        });
+        let mut rmcp = Rmcp::new(address, Duration::from_secs(2)).unwrap();
+        rmcp.activate_with_selection(
+            false,
+            None,
+            SessionConfig::new(Some("admin"), Some(&V15_PASSWORD))
+                .with_privilege(PrivilegeLevel::User),
+        )
+        .unwrap();
+        let mut req = Request::new(
+            CloseSession::by_id(own_id).into(),
+            RequestTargetAddress::Bmc(LogicalUnit::Zero),
+        );
+        rmcp.send(&mut req).unwrap();
+        let drop_start = Instant::now();
+        drop(rmcp);
+        assert!(drop_start.elapsed() < Duration::from_millis(100));
+        server.join().unwrap();
+    }
+}

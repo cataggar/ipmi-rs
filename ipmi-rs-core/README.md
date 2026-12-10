@@ -256,9 +256,15 @@ reserved request value `0x01` (`Callback`) with
 `PrivilegeLevel` values including `Callback` as the echoed *active* operating
 privilege (distinct from session activation's maximum ceiling), and completion
 codes `0x80`/`0x81`/`0x82` map to `SetSessionPrivilegeLevelError`. `app::auth::CloseSession`
-models App `0x3C`, supporting 4-byte `NonZeroU32` session IDs via `by_id` (or
-`From<NonZeroU32>`) and IPMI 2.0 5-byte handle close via `by_handle`, mapping
-`0x87`/`0x88` to `CloseSessionError`. `app::auth::GetSessionInfo` models App `0x3D`, supporting
+models App `0x3C` (IPMI v2.0 Revision 1.1, §22.19), supporting 4-byte `NonZeroU32`
+session IDs via `by_id` (or `From<NonZeroU32>`) and IPMI 2.0 5-byte handle close
+via `by_handle`, mapping `0x87`/`0x88` to `CloseSessionError`. Callers closing the
+current `ipmi-rs` RMCP connection should prefer `Rmcp::deactivate()` (or
+`Rmcp::close()`); a direct 4-byte `CloseSession::by_id` matching the active
+session ID automatically retires `Rmcp`'s active state on success or ambiguous
+post-send failure, whereas 5-byte `CloseSession::by_handle` cannot be matched to
+the current session without `Get Session Info` because an administrator may close
+another session slot by handle. `app::auth::GetSessionInfo` models App `0x3D`, supporting
 current-session, slot-index, handle, and session-ID lookups via
 `SessionLookup`, and handling 3-byte inactive slots as well as active LAN and
 serial/modem transport metadata. For channel cipher discovery (App `0x54`)

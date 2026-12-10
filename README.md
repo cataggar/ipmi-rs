@@ -999,7 +999,8 @@ exceeds `PrivilegeLevel::User` (`Operator`, `Administrator`, or
 is rejected or mismatched.
 
 For **session teardown**, call `rmcp.deactivate()` (or `ipmi.deactivate()`) to
-explicitly send `Close Session` (App `0x3C`) using the negotiated BMC session
+explicitly send `Close Session` (App `0x3C`, IPMI v2.0 Revision 1.1, §22.19)
+using the negotiated BMC session
 ID, clear local session state and keys unconditionally, and inspect any
 `DeactivationError` (including `DeactivationError::NotActive` when no session is
 open). An authenticated RMCP session reserves 1 of its 64 six-bit IPMB
@@ -1011,7 +1012,14 @@ BMC session cleanly even after `ipmb_sequence_budget()` reaches `Some(0)` or an
 in-flight operation was cancelled via `cancellation_token()`. `Drop` and session
 reactivation also perform bounded best-effort `Close Session` cleanup, while
 sessions already terminated by a BMC reset (`ColdReset` / `WarmReset`) skip
-`Close Session` and return `Ok(())` immediately on `deactivate()`.
+`Close Session` and return `Ok(())` immediately on `deactivate()`. Sending a
+direct 4-byte `CloseSession::by_id` matching the active session ID also retires
+`Rmcp`'s active state on success or ambiguous post-send failure so `Drop` sends
+no duplicate `Close Session` and subsequent `deactivate()` returns
+`DeactivationError::NotActive`; 5-byte handle-based `CloseSession::by_handle`
+is not matched to the current session without `Get Session Info` because an
+administrator may be closing another session slot by handle (so callers closing
+the current connection should still prefer `Rmcp::deactivate()`).
 
 ### Selectable RMCP+ crypto backends
 

@@ -108,6 +108,8 @@ pub(super) struct RmcpWithState<T> {
     state: T,
     healthy: bool,
     pending_bmc_reset: bool,
+    pending_self_close: Option<bool>,
+    session_closed: bool,
 }
 
 impl RmcpWithState<Active> {
@@ -119,9 +121,14 @@ impl RmcpWithState<Active> {
         self.healthy
     }
 
+    pub(super) fn is_session_closed(&self) -> bool {
+        self.session_closed
+    }
+
     pub(super) fn mark_unhealthy(&mut self) {
         self.healthy = false;
         self.pending_bmc_reset = false;
+        self.pending_self_close = None;
     }
 
     pub(super) fn session_id(&self) -> Option<NonZeroU32> {
@@ -154,6 +161,7 @@ impl RmcpWithState<Active> {
 
     pub(super) fn prepare_for_teardown(&mut self) {
         self.pending_bmc_reset = false;
+        self.pending_self_close = None;
         match self.state_mut() {
             Active::V1_5(state) => state.prepare_for_teardown(),
             Active::V2_0(state) => state.prepare_for_teardown(),
@@ -167,16 +175,50 @@ impl RmcpWithState<Active> {
         }
     }
 
-    fn targets_bmc_reset(&self, request: &Request) -> bool {
+    fn targets_local_bmc(&self, request: &Request) -> bool {
         let responder_addr = self.responder_addr();
-        let targets_bmc = match request.target() {
+        match request.target() {
             RequestTargetAddress::Bmc(_) => true,
             RequestTargetAddress::BmcOrIpmb(Address(addr), channel, _) => {
                 addr == responder_addr && matches!(channel, Channel::Current | Channel::Primary)
             }
             RequestTargetAddress::Bridged { .. } => false,
+        }
+    }
+
+    fn targets_bmc_reset(&self, request: &Request) -> bool {
+        self.targets_local_bmc(request)
+            && request.netfn() == NetFn::App
+            && matches!(request.cmd(), 0x02 | 0x03)
+    }
+
+    fn targets_local_bmc_lun0(&self, request: &Request) -> bool {
+        let responder_addr = self.responder_addr();
+        match request.target() {
+            RequestTargetAddress::Bmc(LogicalUnit::Zero) => true,
+            RequestTargetAddress::BmcOrIpmb(Address(addr), channel, LogicalUnit::Zero) => {
+                addr == responder_addr && matches!(channel, Channel::Current | Channel::Primary)
+            }
+            RequestTargetAddress::Bmc(_)
+            | RequestTargetAddress::BmcOrIpmb(_, _, _)
+            | RequestTargetAddress::Bridged { .. } => false,
+        }
+    }
+
+    pub(super) fn targets_own_close_session(&self, request: &Request) -> bool {
+        let Some(active_id) = self.session_id() else {
+            return false;
         };
-        targets_bmc && request.netfn() == NetFn::App && matches!(request.cmd(), 0x02 | 0x03)
+        // Only 4-byte ID-based Close Session (IPMI v2.0 Revision 1.1, §22.19)
+        // targeting BMC LUN 0 can be unambiguously matched to this session. A
+        // 5-byte handle-based request (`[0, 0, 0, 0, handle]`) may target
+        // another session slot.
+        self.targets_local_bmc_lun0(request)
+            && request.netfn() == NetFn::App
+            && request.cmd() == 0x3c
+            && request.data().len() == 4
+            && u32::from_le_bytes(request.data()[..4].try_into().expect("checked len"))
+                == active_id.get()
     }
 
     pub(super) fn close_bounded_best_effort(&mut self, max_wait: Duration) {
@@ -230,6 +272,8 @@ impl<T> RmcpWithState<T> {
             state,
             healthy,
             pending_bmc_reset: false,
+            pending_self_close: None,
+            session_closed: false,
         }
     }
 
@@ -525,6 +569,7 @@ impl IpmiConnection for RmcpWithState<Active> {
 
     fn send(&mut self, request: &mut crate::connection::Request) -> Result<(), Self::SendError> {
         let resets_bmc = self.targets_bmc_reset(request);
+        let closes_self = self.targets_own_close_session(request);
         let result = match self.state_mut() {
             Active::V1_5(state) => state
                 .send(request)
@@ -536,12 +581,23 @@ impl IpmiConnection for RmcpWithState<Active> {
                 if resets_bmc && self.healthy {
                     self.healthy = false;
                     self.pending_bmc_reset = true;
+                    self.pending_self_close = None;
+                } else if closes_self {
+                    let was_healthy = self.healthy;
+                    self.healthy = false;
+                    self.pending_bmc_reset = false;
+                    self.pending_self_close = Some(was_healthy);
                 } else {
                     self.pending_bmc_reset = false;
+                    self.pending_self_close = None;
                 }
             }
             Err(RmcpIpmiError::SendOutcomeUnknown(_)) if resets_bmc => {
                 self.mark_unhealthy();
+            }
+            Err(RmcpIpmiError::SendOutcomeUnknown(_)) if closes_self => {
+                self.mark_unhealthy();
+                self.session_closed = true;
             }
             Err(_) => {}
         }
@@ -558,6 +614,16 @@ impl IpmiConnection for RmcpWithState<Active> {
             if pending_bmc_reset && matches!(&result, Ok(response) if response.cc() != 0) {
                 self.healthy = true;
             }
+            if let Some(was_healthy) = self.pending_self_close.take() {
+                if matches!(&result, Ok(response) if response.cc() != 0) {
+                    if was_healthy {
+                        self.healthy = true;
+                    }
+                } else {
+                    self.mark_unhealthy();
+                    self.session_closed = true;
+                }
+            }
         }
         result
     }
@@ -567,20 +633,24 @@ impl IpmiConnection for RmcpWithState<Active> {
         request: &mut crate::connection::Request,
     ) -> Result<Response, Self::Error> {
         let resets_bmc = self.targets_bmc_reset(request);
+        let closes_self = self.targets_own_close_session(request);
         let result = match self.state_mut() {
             Active::V1_5(state) => state.send_recv(request),
             Active::V2_0(state) => state.send_recv(request),
         };
-        if resets_bmc
-            && (matches!(&result, Ok(response) if response.cc() == 0)
-                || matches!(
-                    &result,
-                    Err(RmcpIpmiError::SendOutcomeUnknown(_)
-                        | RmcpIpmiError::OutcomeUnknown(_)
-                        | RmcpIpmiError::Receive(_))
-                ))
-        {
+        let completed_or_ambiguous = matches!(&result, Ok(response) if response.cc() == 0)
+            || matches!(
+                &result,
+                Err(RmcpIpmiError::SendOutcomeUnknown(_)
+                    | RmcpIpmiError::OutcomeUnknown(_)
+                    | RmcpIpmiError::Receive(_))
+            );
+        if resets_bmc && completed_or_ambiguous {
             self.mark_unhealthy();
+        }
+        if closes_self && completed_or_ambiguous {
+            self.mark_unhealthy();
+            self.session_closed = true;
         }
         result
     }
