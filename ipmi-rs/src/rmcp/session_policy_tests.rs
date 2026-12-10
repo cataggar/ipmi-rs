@@ -1,20 +1,26 @@
 use std::{
     net::{SocketAddr, UdpSocket},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+use aes::cipher::{block_padding::NoPadding, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use sha2::Sha256;
 
 use super::{
     checksum::Checksum, v1_5, ActivationError, CipherSuite, CipherSuiteListError,
-    CipherSuitePolicy, CryptoProvider, IpmiConnection, OpenSessionResponseErrorStatusCode,
-    ParseSessionResponseError, PrivilegeLevel, Rmcp, RmcpHeader, SessionConfig,
+    CipherSuitePolicy, CloseSessionError, CryptoProvider, DeactivationError, IpmiConnection,
+    OpenSessionResponseErrorStatusCode, ParseSessionResponseError, PrivilegeLevel, Rmcp,
+    RmcpHeader, RmcpIpmiError, RmcpIpmiSendError, SessionConfig, SetSessionPrivilegeLevelError,
     V2_0ActivationError, ValidateSessionResponseError,
 };
-use crate::connection::{LogicalUnit, Message, Request, RequestTargetAddress};
+use crate::{
+    app::{ColdReset, GetDeviceId, WarmReset},
+    connection::{CompletionErrorCode, LogicalUnit, Message, Request, RequestTargetAddress},
+    Ipmi, IpmiError,
+};
 
 const PASSWORD: &[u8] = b"test-password-not-kg";
 const KG: &[u8] = b"distinct-test-kg-key";
@@ -91,6 +97,85 @@ fn ensure_no_fallback(socket: &UdpSocket) {
         socket.recv_from(&mut [0u8; 1024]).is_err(),
         "unexpected handshake continuation or fallback"
     );
+}
+
+fn recv_secure_ipmi(
+    socket: &UdpSocket,
+    suite: CipherSuite,
+    bmc_id: &[u8; 4],
+    k1: &[u8],
+    aes_key: &[u8; 16],
+    expected_seq: u32,
+) -> (Vec<u8>, SocketAddr) {
+    let (authenticated, peer) = recv(socket);
+    assert_eq!(&authenticated[..6], &[6, 0, 0xff, 7, 6, 0xc0]);
+    assert_eq!(&authenticated[6..10], bmc_id);
+    assert_eq!(&authenticated[10..14], &expected_seq.to_le_bytes());
+    let tag_len = if suite == CipherSuite::Id3 { 12 } else { 16 };
+    let tag_start = authenticated.len() - tag_len;
+    assert_eq!(
+        &authenticated[tag_start..],
+        &mac(suite, k1, &authenticated[4..tag_start])[..tag_len]
+    );
+    let payload_len = u16::from_le_bytes(authenticated[14..16].try_into().unwrap()) as usize;
+    let iv: [u8; 16] = authenticated[16..32].try_into().unwrap();
+    let mut ciphertext = authenticated[32..16 + payload_len].to_vec();
+    let decrypted = cbc::Decryptor::<aes::Aes128>::new(&(*aes_key).into(), &iv.into())
+        .decrypt_padded_mut::<NoPadding>(&mut ciphertext)
+        .unwrap();
+    let pad_len = *decrypted.last().unwrap() as usize;
+    let msg_end = decrypted.len() - pad_len - 1;
+    (decrypted[..msg_end].to_vec(), peer)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_secure_ipmi(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    suite: CipherSuite,
+    console_id: &[u8; 4],
+    k1: &[u8],
+    aes_key: &[u8; 16],
+    session_seq: u32,
+    request_ipmb: &[u8],
+    cc: u8,
+    body: &[u8],
+) {
+    let mut plaintext = vec![
+        request_ipmb[3],
+        request_ipmb[1] + 4,
+        0,
+        request_ipmb[0],
+        request_ipmb[4],
+        request_ipmb[5],
+        cc,
+    ];
+    plaintext[2] = Checksum::from_iter(plaintext[..2].iter().copied());
+    plaintext.extend_from_slice(body);
+    plaintext.push(Checksum::from_iter(plaintext[3..].iter().copied()));
+    let pad_len = (16 - (plaintext.len() + 1) % 16) % 16;
+    for pad_byte in 1..=pad_len as u8 {
+        plaintext.push(pad_byte);
+    }
+    plaintext.push(pad_len as u8);
+    let block_len = plaintext.len();
+
+    let reply_iv: [u8; 16] = core::array::from_fn(|i| (0x70 + session_seq as usize + i) as u8);
+    cbc::Encryptor::<aes::Aes128>::new(&(*aes_key).into(), &reply_iv.into())
+        .encrypt_padded_mut::<NoPadding>(&mut plaintext, block_len)
+        .unwrap();
+    let mut reply = vec![6, 0, 0xff, 7, 6, 0xc0];
+    reply.extend_from_slice(console_id);
+    reply.extend_from_slice(&session_seq.to_le_bytes());
+    reply.extend_from_slice(&((16 + plaintext.len()) as u16).to_le_bytes());
+    reply.extend_from_slice(&reply_iv);
+    reply.extend_from_slice(&plaintext);
+    let integrity_pad_len = (4 - (reply.len() - 4 + 2) % 4) % 4;
+    reply.extend(std::iter::repeat_n(0xff, integrity_pad_len));
+    reply.extend_from_slice(&[integrity_pad_len as u8, 7]);
+    let tag_len = if suite == CipherSuite::Id3 { 12 } else { 16 };
+    reply.extend_from_slice(&mac(suite, k1, &reply[4..])[..tag_len]);
+    socket.send_to(&reply, peer).unwrap();
 }
 
 fn mock_bmc(
@@ -234,16 +319,32 @@ fn mock_bmc(
     );
     send_handshake(&socket, peer, 0x15, &rakp4);
 
-    let (authenticated, _) = recv(&socket);
-    assert_eq!(&authenticated[..6], &[6, 0, 0xff, 7, 6, 0xc0]);
-    assert_eq!(&authenticated[6..10], &BMC_ID);
     let k1 = mac(suite, &sik, &[1; 20]);
-    let tag_len = if suite == CipherSuite::Id3 { 12 } else { 16 };
-    let tag_start = authenticated.len() - tag_len;
-    assert_eq!(
-        &authenticated[tag_start..],
-        &mac(suite, &k1, &authenticated[4..tag_start])[..tag_len]
-    );
+    let k2 = mac(suite, &sik, &[2; 20]);
+    let aes_key: [u8; 16] = k2[..16].try_into().unwrap();
+    let mut next_seq = 1u32;
+    if u8::from(privilege) > u8::from(PrivilegeLevel::User) {
+        let (set_priv, peer) = recv_secure_ipmi(&socket, suite, &BMC_ID, &k1, &aes_key, next_seq);
+        assert_eq!(set_priv[5], 0x3b);
+        assert_eq!(&set_priv[6..7], &[u8::from(privilege)]);
+        send_secure_ipmi(
+            &socket,
+            peer,
+            suite,
+            &console_id,
+            &k1,
+            &aes_key,
+            next_seq,
+            &set_priv,
+            0,
+            &[u8::from(privilege)],
+        );
+        next_seq += 1;
+    }
+
+    let (cmd_req, _) = recv_secure_ipmi(&socket, suite, &BMC_ID, &k1, &aes_key, next_seq);
+    assert_eq!(cmd_req[5], 0x01);
+    assert_eq!(&cmd_req[6..7], &[0xa5]);
 }
 
 fn exercise(
@@ -272,6 +373,7 @@ fn exercise(
     );
     if result.is_ok() {
         assert!(rmcp.is_rmcp_plus());
+        assert_eq!(rmcp.active_privilege(), Some(privilege));
         let mut request = Request::new(
             Message::new_raw(6, 1, vec![0xa5]),
             RequestTargetAddress::Bmc(LogicalUnit::Zero),
@@ -343,6 +445,7 @@ fn best_available_fails_closed_on_unavailable_or_invalid_discovery() {
             (SEVENTEEN.to_vec(), true, "probe"),
             (vec![0xc0, 1, 1, 0, 0], false, "unsupported"),
             (vec![0xc0, 17, 1, 4, 1], false, "mismatch"),
+            (vec![0xc0, 17, 0x43, 0x44, 0x81], false, "mistagged"),
             (vec![0xc0, 3, 1], false, "truncated"),
         ] {
             let result = exercise(
@@ -362,6 +465,15 @@ fn best_available_fails_closed_on_unavailable_or_invalid_discovery() {
                         result,
                         Err(ActivationError::InvalidCipherSuiteList(
                             CipherSuiteListError::MismatchedAlgorithms(CipherSuite::Id17)
+                        ))
+                    ),
+                    "mistagged" => matches!(
+                        result,
+                        Err(ActivationError::InvalidCipherSuiteList(
+                            CipherSuiteListError::InvalidAlgorithmTag {
+                                offset: 2,
+                                byte: 0x43,
+                            }
                         ))
                     ),
                     _ => matches!(
@@ -451,4 +563,681 @@ fn session_config_debug_redacts_both_secrets() {
     assert!(!debug.contains(std::str::from_utf8(PASSWORD).unwrap()));
     assert!(!debug.contains(std::str::from_utf8(KG).unwrap()));
     assert!(debug.contains("<redacted>"));
+}
+
+fn serve_handshake(
+    socket: &UdpSocket,
+    bmc_id: [u8; 4],
+    privilege: PrivilegeLevel,
+    suite: CipherSuite,
+) -> ([u8; 4], Vec<u8>, [u8; 16], SocketAddr) {
+    let (ping, peer) = recv(socket);
+    assert_eq!(&ping[..4], &[6, 0, 0xff, 6]);
+    let mut pong = vec![6, 0, 0xff, 6, 0, 0, 0x11, 0xbe, 0x40, ping[9], 0, 16];
+    pong.extend_from_slice(&[0; 8]);
+    pong.push(0x80);
+    pong.extend_from_slice(&[0; 7]);
+    socket.send_to(&pong, peer).unwrap();
+
+    let (caps, peer) = recv(socket);
+    let req = v1_5::Message::from_data(None, &caps[4..]).unwrap();
+    assert_eq!(req.payload[5], 0x38);
+    send_ipmi(socket, peer, &caps, &[0x0e, 0x80, 0, 0x02, 0, 0, 0, 0], 0);
+
+    let (open, peer) = recv(socket);
+    assert_eq!(&open[..6], &[6, 0, 0xff, 7, 6, 0x10]);
+    let console_id: [u8; 4] = open[20..24].try_into().unwrap();
+    let mut open_response = vec![open[16], 0, u8::from(privilege), 0];
+    open_response.extend_from_slice(&console_id);
+    open_response.extend_from_slice(&bmc_id);
+    open_response.extend_from_slice(&open[24..48]);
+    send_handshake(socket, peer, 0x11, &open_response);
+
+    let (rakp1, peer) = recv(socket);
+    let rakp1 = &rakp1[16..];
+    let console_random = &rakp1[8..24];
+    let role = &rakp1[24..25];
+    let user_len_and_name = &rakp1[27..];
+    let mut key_exchange_input = Vec::new();
+    key_exchange_input.extend_from_slice(&console_id);
+    key_exchange_input.extend_from_slice(&bmc_id);
+    key_exchange_input.extend_from_slice(console_random);
+    key_exchange_input.extend_from_slice(&BMC_RANDOM);
+    key_exchange_input.extend_from_slice(&BMC_GUID);
+    key_exchange_input.extend_from_slice(role);
+    key_exchange_input.extend_from_slice(user_len_and_name);
+    let mut rakp2 = vec![rakp1[0], 0, 0, 0];
+    rakp2.extend_from_slice(&console_id);
+    rakp2.extend_from_slice(&BMC_RANDOM);
+    rakp2.extend_from_slice(&BMC_GUID);
+    rakp2.extend_from_slice(&mac(suite, PASSWORD, &key_exchange_input));
+    send_handshake(socket, peer, 0x13, &rakp2);
+
+    let (rakp3, peer) = recv(socket);
+    let rakp3 = &rakp3[16..];
+    let mut sik_input = Vec::new();
+    sik_input.extend_from_slice(console_random);
+    sik_input.extend_from_slice(&BMC_RANDOM);
+    sik_input.extend_from_slice(role);
+    sik_input.extend_from_slice(user_len_and_name);
+    let sik = mac(suite, KG, &sik_input);
+    let mut rakp4_input = Vec::new();
+    rakp4_input.extend_from_slice(console_random);
+    rakp4_input.extend_from_slice(&bmc_id);
+    rakp4_input.extend_from_slice(&BMC_GUID);
+    let mut rakp4 = vec![rakp3[0], 0, 0, 0];
+    rakp4.extend_from_slice(&console_id);
+    rakp4.extend_from_slice(
+        &mac(suite, &sik, &rakp4_input)[..if suite == CipherSuite::Id3 { 12 } else { 16 }],
+    );
+    send_handshake(socket, peer, 0x15, &rakp4);
+
+    let k1 = mac(suite, &sik, &[1; 20]);
+    let k2 = mac(suite, &sik, &[2; 20]);
+    let aes_key: [u8; 16] = k2[..16].try_into().unwrap();
+    (console_id, k1, aes_key, peer)
+}
+
+#[test]
+fn privilege_elevation_failures_and_mismatch_close_opened_rmcp_plus_session() {
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        Reject(u8),
+        EchoLower,
+    }
+
+    for &provider in CryptoProvider::enabled_for_tests() {
+        for suite in [CipherSuite::Id3, CipherSuite::Id17] {
+            for outcome in [
+                Outcome::Reject(0x80),
+                Outcome::Reject(0x81),
+                Outcome::Reject(0xd4),
+                Outcome::EchoLower,
+            ] {
+                let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let address = socket.local_addr().unwrap();
+                let server = thread::spawn(move || {
+                    let (console_id, k1, aes_key, _) =
+                        serve_handshake(&socket, BMC_ID, PrivilegeLevel::Administrator, suite);
+                    let (set_priv, peer) =
+                        recv_secure_ipmi(&socket, suite, &BMC_ID, &k1, &aes_key, 1);
+                    assert_eq!(set_priv[5], 0x3b);
+                    assert_eq!(&set_priv[6..7], &[4]);
+                    match outcome {
+                        Outcome::Reject(cc) => send_secure_ipmi(
+                            &socket,
+                            peer,
+                            suite,
+                            &console_id,
+                            &k1,
+                            &aes_key,
+                            1,
+                            &set_priv,
+                            cc,
+                            &[],
+                        ),
+                        Outcome::EchoLower => send_secure_ipmi(
+                            &socket,
+                            peer,
+                            suite,
+                            &console_id,
+                            &k1,
+                            &aes_key,
+                            1,
+                            &set_priv,
+                            0,
+                            &[u8::from(PrivilegeLevel::User)],
+                        ),
+                    }
+                    let (close_req, peer) =
+                        recv_secure_ipmi(&socket, suite, &BMC_ID, &k1, &aes_key, 2);
+                    assert_eq!(close_req[5], 0x3c);
+                    assert_eq!(&close_req[6..10], &BMC_ID);
+                    send_secure_ipmi(
+                        &socket,
+                        peer,
+                        suite,
+                        &console_id,
+                        &k1,
+                        &aes_key,
+                        2,
+                        &close_req,
+                        0,
+                        &[],
+                    );
+                    ensure_no_fallback(&socket);
+                });
+
+                let mut rmcp = Rmcp::new(address, Duration::from_secs(2)).unwrap();
+                let result = rmcp.activate_with_session_config(
+                    SessionConfig::new(Some(USERNAME), Some(PASSWORD))
+                        .with_kg(KG)
+                        .with_privilege(PrivilegeLevel::Administrator)
+                        .with_provider(provider)
+                        .with_cipher_suite_policy(CipherSuitePolicy::Exact(suite)),
+                );
+                assert!(!rmcp.is_active());
+                assert_eq!(rmcp.active_privilege(), None);
+                match outcome {
+                    Outcome::Reject(0x80) => assert!(matches!(
+                        result,
+                        Err(ActivationError::SetSessionPrivilegeLevel(
+                            IpmiError::Command {
+                                error: SetSessionPrivilegeLevelError::LevelNotAvailableForUser,
+                                ..
+                            }
+                        ))
+                    )),
+                    Outcome::Reject(0x81) => assert!(matches!(
+                        result,
+                        Err(ActivationError::SetSessionPrivilegeLevel(
+                            IpmiError::Command {
+                                error: SetSessionPrivilegeLevelError::ExceedsPrivilegeLimit,
+                                ..
+                            }
+                        ))
+                    )),
+                    Outcome::Reject(0xd4) => assert!(matches!(
+                        result,
+                        Err(ActivationError::SetSessionPrivilegeLevel(
+                            IpmiError::Failed {
+                                completion_code: CompletionErrorCode::InsufficientPrivilege,
+                                ..
+                            }
+                        ))
+                    )),
+                    Outcome::Reject(_) => unreachable!(),
+                    Outcome::EchoLower => assert!(matches!(
+                        result,
+                        Err(ActivationError::SessionPrivilegeLevelMismatch {
+                            requested: PrivilegeLevel::Administrator,
+                            active: PrivilegeLevel::User,
+                        })
+                    )),
+                }
+                drop(rmcp);
+                server.join().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn rmcp_plus_deactivate_reactivate_drop_and_bmc_reset_lifecycle() {
+    for &provider in CryptoProvider::enabled_for_tests() {
+        for suite in [CipherSuite::Id3, CipherSuite::Id17] {
+            // 1. Explicit Ipmi::<Rmcp>::deactivate succeeds, clears state, and second call returns NotActive.
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let address = socket.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (console_id, k1, aes_key, _) =
+                    serve_handshake(&socket, BMC_ID, PrivilegeLevel::Administrator, suite);
+                let (set_priv, peer) = recv_secure_ipmi(&socket, suite, &BMC_ID, &k1, &aes_key, 1);
+                assert_eq!(set_priv[5], 0x3b);
+                send_secure_ipmi(
+                    &socket,
+                    peer,
+                    suite,
+                    &console_id,
+                    &k1,
+                    &aes_key,
+                    1,
+                    &set_priv,
+                    0,
+                    &[4],
+                );
+                let (close_req, peer) = recv_secure_ipmi(&socket, suite, &BMC_ID, &k1, &aes_key, 2);
+                assert_eq!(close_req[5], 0x3c);
+                assert_eq!(&close_req[6..10], &BMC_ID);
+                send_secure_ipmi(
+                    &socket,
+                    peer,
+                    suite,
+                    &console_id,
+                    &k1,
+                    &aes_key,
+                    2,
+                    &close_req,
+                    0,
+                    &[],
+                );
+                ensure_no_fallback(&socket);
+            });
+            let mut rmcp = Rmcp::new(address, Duration::from_secs(2)).unwrap();
+            rmcp.activate_with_session_config(
+                SessionConfig::new(Some(USERNAME), Some(PASSWORD))
+                    .with_kg(KG)
+                    .with_provider(provider)
+                    .with_cipher_suite_policy(CipherSuitePolicy::Exact(suite)),
+            )
+            .unwrap();
+            let mut ipmi = Ipmi::new(rmcp);
+            assert_eq!(ipmi.active_privilege(), Some(PrivilegeLevel::Administrator));
+            ipmi.deactivate().unwrap();
+            assert_eq!(ipmi.active_privilege(), None);
+            assert!(matches!(ipmi.close(), Err(DeactivationError::NotActive)));
+            drop(ipmi);
+            server.join().unwrap();
+
+            // 2. BMC rejecting CloseSession (0x87) returns Err and still clears local state; Drop sends nothing.
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let address = socket.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (console_id, k1, aes_key, _) =
+                    serve_handshake(&socket, BMC_ID, PrivilegeLevel::User, suite);
+                let (close_req, peer) = recv_secure_ipmi(&socket, suite, &BMC_ID, &k1, &aes_key, 1);
+                assert_eq!(close_req[5], 0x3c);
+                assert_eq!(&close_req[6..10], &BMC_ID);
+                send_secure_ipmi(
+                    &socket,
+                    peer,
+                    suite,
+                    &console_id,
+                    &k1,
+                    &aes_key,
+                    1,
+                    &close_req,
+                    0x87,
+                    &[],
+                );
+                ensure_no_fallback(&socket);
+            });
+            let mut rmcp = Rmcp::new(address, Duration::from_secs(2)).unwrap();
+            rmcp.activate_with_session_config(
+                SessionConfig::new(Some(USERNAME), Some(PASSWORD))
+                    .with_kg(KG)
+                    .with_privilege(PrivilegeLevel::User)
+                    .with_provider(provider)
+                    .with_cipher_suite_policy(CipherSuitePolicy::Exact(suite)),
+            )
+            .unwrap();
+            assert!(matches!(
+                rmcp.deactivate(),
+                Err(DeactivationError::CloseSession(IpmiError::Command {
+                    error: CloseSessionError::InvalidSessionId,
+                    ..
+                }))
+            ));
+            assert!(!rmcp.is_active());
+            drop(rmcp);
+            server.join().unwrap();
+
+            // 3. Reactivating an active Rmcp closes the first session, and Drop closes the second session.
+            let second_id = 0x11223344u32.to_le_bytes();
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let address = socket.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (console_id_1, k1_1, aes_1, _) =
+                    serve_handshake(&socket, BMC_ID, PrivilegeLevel::User, suite);
+                let (close_1, peer_1) = recv_secure_ipmi(&socket, suite, &BMC_ID, &k1_1, &aes_1, 1);
+                assert_eq!(close_1[5], 0x3c);
+                assert_eq!(&close_1[6..10], &BMC_ID);
+                send_secure_ipmi(
+                    &socket,
+                    peer_1,
+                    suite,
+                    &console_id_1,
+                    &k1_1,
+                    &aes_1,
+                    1,
+                    &close_1,
+                    0,
+                    &[],
+                );
+
+                let (console_id_2, k1_2, aes_2, _) =
+                    serve_handshake(&socket, second_id, PrivilegeLevel::User, suite);
+                let (close_2, peer_2) =
+                    recv_secure_ipmi(&socket, suite, &second_id, &k1_2, &aes_2, 1);
+                assert_eq!(close_2[5], 0x3c);
+                assert_eq!(&close_2[6..10], &second_id);
+                send_secure_ipmi(
+                    &socket,
+                    peer_2,
+                    suite,
+                    &console_id_2,
+                    &k1_2,
+                    &aes_2,
+                    1,
+                    &close_2,
+                    0,
+                    &[],
+                );
+            });
+            let mut rmcp = Rmcp::new(address, Duration::from_secs(2)).unwrap();
+            for _ in 0..2 {
+                rmcp.activate_with_session_config(
+                    SessionConfig::new(Some(USERNAME), Some(PASSWORD))
+                        .with_kg(KG)
+                        .with_privilege(PrivilegeLevel::User)
+                        .with_provider(provider)
+                        .with_cipher_suite_policy(CipherSuitePolicy::Exact(suite)),
+                )
+                .unwrap();
+            }
+            drop(rmcp);
+            server.join().unwrap();
+
+            // 4. ColdReset (0x02) and WarmReset (0x03) mark the session unhealthy so Drop skips CloseSession.
+            for reset_cmd in [0x02u8, 0x03u8] {
+                let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let address = socket.local_addr().unwrap();
+                let server = thread::spawn(move || {
+                    let (console_id, k1, aes_key, _) =
+                        serve_handshake(&socket, BMC_ID, PrivilegeLevel::User, suite);
+                    let (reset_req, peer) =
+                        recv_secure_ipmi(&socket, suite, &BMC_ID, &k1, &aes_key, 1);
+                    assert_eq!(reset_req[5], reset_cmd);
+                    send_secure_ipmi(
+                        &socket,
+                        peer,
+                        suite,
+                        &console_id,
+                        &k1,
+                        &aes_key,
+                        1,
+                        &reset_req,
+                        0,
+                        &[],
+                    );
+                    ensure_no_fallback(&socket);
+                });
+                let mut rmcp = Rmcp::new(address, Duration::from_secs(2)).unwrap();
+                rmcp.activate_with_session_config(
+                    SessionConfig::new(Some(USERNAME), Some(PASSWORD))
+                        .with_kg(KG)
+                        .with_privilege(PrivilegeLevel::User)
+                        .with_provider(provider)
+                        .with_cipher_suite_policy(CipherSuitePolicy::Exact(suite)),
+                )
+                .unwrap();
+                if reset_cmd == 0x02 {
+                    Ipmi::new(&mut rmcp).send_recv(ColdReset).unwrap();
+                } else {
+                    Ipmi::new(&mut rmcp).send_recv(WarmReset).unwrap();
+                }
+                let drop_start = Instant::now();
+                drop(rmcp);
+                assert!(drop_start.elapsed() < Duration::from_millis(100));
+                server.join().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn rmcp_plus_exhausted_budget_cancelled_token_and_cold_reset_deactivate() {
+    let device_id_body = [
+        0x20u8, 0x01, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    for &provider in CryptoProvider::enabled_for_tests() {
+        for suite in [CipherSuite::Id3, CipherSuite::Id17] {
+            // 1a. Exhaust Administrator session budget (62) to Some(0), leak SOL state, then deactivate().
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let address = socket.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (console_id, k1, aes_key, _) =
+                    serve_handshake(&socket, BMC_ID, PrivilegeLevel::Administrator, suite);
+                let (set_priv, peer) = recv_secure_ipmi(&socket, suite, &BMC_ID, &k1, &aes_key, 1);
+                assert_eq!(set_priv[5], 0x3b);
+                assert_eq!(set_priv[4] >> 2, 0);
+                send_secure_ipmi(
+                    &socket,
+                    peer,
+                    suite,
+                    &console_id,
+                    &k1,
+                    &aes_key,
+                    1,
+                    &set_priv,
+                    0,
+                    &[4],
+                );
+
+                for i in 0..62u32 {
+                    let (req, peer) =
+                        recv_secure_ipmi(&socket, suite, &BMC_ID, &k1, &aes_key, 2 + i);
+                    assert_eq!(req[5], 0x01);
+                    assert_eq!(req[4] >> 2, (1 + i) as u8);
+                    send_secure_ipmi(
+                        &socket,
+                        peer,
+                        suite,
+                        &console_id,
+                        &k1,
+                        &aes_key,
+                        2 + i,
+                        &req,
+                        0,
+                        &device_id_body,
+                    );
+                }
+
+                let (close_req, peer) =
+                    recv_secure_ipmi(&socket, suite, &BMC_ID, &k1, &aes_key, 64);
+                assert_eq!(close_req[5], 0x3c);
+                assert_eq!(close_req[4] >> 2, 63);
+                assert_eq!(&close_req[6..10], &BMC_ID);
+                send_secure_ipmi(
+                    &socket,
+                    peer,
+                    suite,
+                    &console_id,
+                    &k1,
+                    &aes_key,
+                    64,
+                    &close_req,
+                    0,
+                    &[],
+                );
+                ensure_no_fallback(&socket);
+            });
+
+            let mut rmcp = Rmcp::new(address, Duration::from_secs(2)).unwrap();
+            rmcp.activate_with_session_config(
+                SessionConfig::new(Some(USERNAME), Some(PASSWORD))
+                    .with_kg(KG)
+                    .with_provider(provider)
+                    .with_cipher_suite_policy(CipherSuitePolicy::Exact(suite)),
+            )
+            .unwrap();
+            assert_eq!(rmcp.ipmb_sequence_budget(), Some(62));
+            for _ in 0..62 {
+                Ipmi::new(&mut rmcp).send_recv(GetDeviceId).unwrap();
+            }
+            assert_eq!(rmcp.ipmb_sequence_budget(), Some(0));
+            assert!(matches!(
+                Ipmi::new(&mut rmcp).send_recv(GetDeviceId),
+                Err(IpmiError::Connection(RmcpIpmiError::Send(
+                    RmcpIpmiSendError::IpmbSequenceExhausted
+                )))
+            ));
+            if let Some(active) = &mut rmcp.active_state {
+                if let super::internal::Active::V2_0(state) = active.state_mut() {
+                    state.sol_open();
+                }
+            }
+            rmcp.deactivate().unwrap();
+            assert!(!rmcp.is_active());
+            server.join().unwrap();
+
+            // 1b. Exhaust User session budget (63) to Some(0), then reactivate and Drop using seq 63.
+            let second_id = 0x11223344u32.to_le_bytes();
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let address = socket.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                for sid in [BMC_ID, second_id] {
+                    let (console_id, k1, aes_key, _) =
+                        serve_handshake(&socket, sid, PrivilegeLevel::User, suite);
+                    for i in 0..63u32 {
+                        let (req, peer) =
+                            recv_secure_ipmi(&socket, suite, &sid, &k1, &aes_key, 1 + i);
+                        assert_eq!(req[5], 0x01);
+                        assert_eq!(req[4] >> 2, i as u8);
+                        send_secure_ipmi(
+                            &socket,
+                            peer,
+                            suite,
+                            &console_id,
+                            &k1,
+                            &aes_key,
+                            1 + i,
+                            &req,
+                            0,
+                            &device_id_body,
+                        );
+                    }
+                    let (close_req, peer) =
+                        recv_secure_ipmi(&socket, suite, &sid, &k1, &aes_key, 64);
+                    assert_eq!(close_req[5], 0x3c);
+                    assert_eq!(close_req[4] >> 2, 63);
+                    assert_eq!(&close_req[6..10], &sid);
+                    send_secure_ipmi(
+                        &socket,
+                        peer,
+                        suite,
+                        &console_id,
+                        &k1,
+                        &aes_key,
+                        64,
+                        &close_req,
+                        0,
+                        &[],
+                    );
+                }
+            });
+            let mut rmcp = Rmcp::new(address, Duration::from_secs(2)).unwrap();
+            for _ in 0..2 {
+                rmcp.activate_with_session_config(
+                    SessionConfig::new(Some(USERNAME), Some(PASSWORD))
+                        .with_kg(KG)
+                        .with_privilege(PrivilegeLevel::User)
+                        .with_provider(provider)
+                        .with_cipher_suite_policy(CipherSuitePolicy::Exact(suite)),
+                )
+                .unwrap();
+                assert_eq!(rmcp.ipmb_sequence_budget(), Some(63));
+                for _ in 0..63 {
+                    Ipmi::new(&mut rmcp).send_recv(GetDeviceId).unwrap();
+                }
+                assert_eq!(rmcp.ipmb_sequence_budget(), Some(0));
+            }
+            drop(rmcp);
+            server.join().unwrap();
+
+            // 2. Sticky cancelled CancellationToken still sends CloseSession on rmcp.deactivate().
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let address = socket.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (console_id, k1, aes_key, _) =
+                    serve_handshake(&socket, BMC_ID, PrivilegeLevel::User, suite);
+                let (close_req, peer) = recv_secure_ipmi(&socket, suite, &BMC_ID, &k1, &aes_key, 1);
+                assert_eq!(close_req[5], 0x3c);
+                assert_eq!(&close_req[6..10], &BMC_ID);
+                send_secure_ipmi(
+                    &socket,
+                    peer,
+                    suite,
+                    &console_id,
+                    &k1,
+                    &aes_key,
+                    1,
+                    &close_req,
+                    0,
+                    &[],
+                );
+                ensure_no_fallback(&socket);
+            });
+            let mut rmcp = Rmcp::new(address, Duration::from_secs(2)).unwrap();
+            rmcp.activate_with_session_config(
+                SessionConfig::new(Some(USERNAME), Some(PASSWORD))
+                    .with_kg(KG)
+                    .with_privilege(PrivilegeLevel::User)
+                    .with_provider(provider)
+                    .with_cipher_suite_policy(CipherSuitePolicy::Exact(suite)),
+            )
+            .unwrap();
+            rmcp.cancellation_token().cancel();
+            assert!(matches!(
+                Ipmi::new(&mut rmcp).send_recv(GetDeviceId),
+                Err(IpmiError::Connection(RmcpIpmiError::Send(
+                    RmcpIpmiSendError::Cancelled
+                )))
+            ));
+            rmcp.deactivate().unwrap();
+            assert!(!rmcp.is_active());
+            assert!(rmcp.cancellation_token().is_cancelled());
+            server.join().unwrap();
+
+            // 3. ColdReset (App 0x02) makes explicit rmcp.deactivate() return Ok(()) immediately (<200ms).
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let address = socket.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (console_id, k1, aes_key, _) =
+                    serve_handshake(&socket, BMC_ID, PrivilegeLevel::User, suite);
+                let (reset_req, peer) = recv_secure_ipmi(&socket, suite, &BMC_ID, &k1, &aes_key, 1);
+                assert_eq!(reset_req[5], 0x02);
+                send_secure_ipmi(
+                    &socket,
+                    peer,
+                    suite,
+                    &console_id,
+                    &k1,
+                    &aes_key,
+                    1,
+                    &reset_req,
+                    0,
+                    &[],
+                );
+                ensure_no_fallback(&socket);
+            });
+            let mut rmcp = Rmcp::new(address, Duration::from_secs(2)).unwrap();
+            rmcp.activate_with_session_config(
+                SessionConfig::new(Some(USERNAME), Some(PASSWORD))
+                    .with_kg(KG)
+                    .with_privilege(PrivilegeLevel::User)
+                    .with_provider(provider)
+                    .with_cipher_suite_policy(CipherSuitePolicy::Exact(suite)),
+            )
+            .unwrap();
+            Ipmi::new(&mut rmcp).send_recv(ColdReset).unwrap();
+            let start = Instant::now();
+            rmcp.deactivate().unwrap();
+            assert!(start.elapsed() < Duration::from_millis(200));
+            assert!(!rmcp.is_active());
+            assert!(matches!(
+                rmcp.deactivate(),
+                Err(DeactivationError::NotActive)
+            ));
+            server.join().unwrap();
+        }
+    }
 }

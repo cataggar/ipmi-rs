@@ -9,10 +9,13 @@ use std::{
 };
 
 use crate::{
-    app::auth::{CipherSuite, GetChannelAuthenticationCapabilities, GetChannelCipherSuites},
+    app::auth::{
+        CipherSuite, CloseSession, GetChannelAuthenticationCapabilities, GetChannelCipherSuites,
+        PrivilegeLevel, SetSessionPrivilegeLevel,
+    },
     connection::{
-        Address, Channel, IpmbTarget, IpmiConnection, LogicalUnit, Request, RequestTargetAddress,
-        Response,
+        Address, Channel, IpmbTarget, IpmiConnection, LogicalUnit, NetFn, Request,
+        RequestTargetAddress, Response,
     },
 };
 
@@ -24,6 +27,8 @@ use super::{
     ASFMessage, ASFMessageType, ActivationError, CipherSuiteListError, CipherSuitePolicy,
     RmcpHeader, RmcpIpmiError, RmcpIpmiReceiveError, RmcpIpmiSendError, RmcpType, SessionConfig,
 };
+
+pub(super) const CLEANUP_WAIT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy)]
 struct ExpectedReply {
@@ -61,6 +66,7 @@ pub struct IpmbState {
     retired_sequences: [bool; 64],
     get_message_supported: bool,
     reserved_sequences: Option<usize>,
+    teardown_reserved: bool,
 }
 
 impl Default for IpmbState {
@@ -74,6 +80,7 @@ impl Default for IpmbState {
             retired_sequences: [false; 64],
             get_message_supported: true,
             reserved_sequences: None,
+            teardown_reserved: false,
         }
     }
 }
@@ -97,19 +104,93 @@ pub enum Active {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct RmcpWithState<T>(T);
+pub(super) struct RmcpWithState<T> {
+    state: T,
+    healthy: bool,
+    pending_bmc_reset: bool,
+}
 
 impl RmcpWithState<Active> {
-    /// The session ID of the active session.
+    pub(super) fn is_rmcp_plus(&self) -> bool {
+        matches!(self.state(), Active::V2_0(_))
+    }
+
+    pub(super) fn is_healthy(&self) -> bool {
+        self.healthy
+    }
+
+    pub(super) fn mark_unhealthy(&mut self) {
+        self.healthy = false;
+        self.pending_bmc_reset = false;
+    }
+
     pub(super) fn session_id(&self) -> Option<NonZeroU32> {
-        match &self.0 {
+        match self.state() {
             Active::V1_5(state) => state.session_id(),
             Active::V2_0(state) => Some(state.session_id()),
         }
     }
 
-    pub(super) fn is_rmcp_plus(&self) -> bool {
-        matches!(self.state(), Active::V2_0(_))
+    pub(super) fn active_privilege(&self) -> Option<PrivilegeLevel> {
+        match self.state() {
+            Active::V1_5(state) => state.active_privilege(),
+            Active::V2_0(state) => state.active_privilege(),
+        }
+    }
+
+    pub(super) fn set_active_privilege(&mut self, privilege: Option<PrivilegeLevel>) {
+        match self.state_mut() {
+            Active::V1_5(state) => state.set_active_privilege(privilege),
+            Active::V2_0(state) => state.set_active_privilege(privilege),
+        }
+    }
+
+    pub(super) fn reserve_teardown_sequence(&mut self) {
+        match self.state_mut() {
+            Active::V1_5(state) => state.reserve_teardown_sequence(),
+            Active::V2_0(state) => state.reserve_teardown_sequence(),
+        }
+    }
+
+    pub(super) fn prepare_for_teardown(&mut self) {
+        self.pending_bmc_reset = false;
+        match self.state_mut() {
+            Active::V1_5(state) => state.prepare_for_teardown(),
+            Active::V2_0(state) => state.prepare_for_teardown(),
+        }
+    }
+
+    fn responder_addr(&self) -> u8 {
+        match self.state() {
+            Active::V1_5(state) => state.responder_addr(),
+            Active::V2_0(state) => state.responder_addr(),
+        }
+    }
+
+    fn targets_bmc_reset(&self, request: &Request) -> bool {
+        let responder_addr = self.responder_addr();
+        let targets_bmc = match request.target() {
+            RequestTargetAddress::Bmc(_) => true,
+            RequestTargetAddress::BmcOrIpmb(Address(addr), channel, _) => {
+                addr == responder_addr && matches!(channel, Channel::Current | Channel::Primary)
+            }
+            RequestTargetAddress::Bridged { .. } => false,
+        };
+        targets_bmc && request.netfn() == NetFn::App && matches!(request.cmd(), 0x02 | 0x03)
+    }
+
+    pub(super) fn close_bounded_best_effort(&mut self, max_wait: Duration) {
+        if !self.is_healthy() {
+            return;
+        }
+        self.mark_unhealthy();
+        let Some(session_id) = self.session_id() else {
+            return;
+        };
+        self.prepare_for_teardown();
+        let old_policy = self.state_mut().socket_mut().begin_cleanup(max_wait);
+        let _ = crate::Ipmi::new(&mut *self).send_recv(CloseSession::by_id(session_id));
+        self.state_mut().socket_mut().end_cleanup(old_policy);
     }
 
     pub(super) fn ipmb_sequence_budget(&self) -> usize {
@@ -144,25 +225,33 @@ impl Active {
 }
 
 impl<T> RmcpWithState<T> {
+    fn new_state(state: T, healthy: bool) -> Self {
+        Self {
+            state,
+            healthy,
+            pending_bmc_reset: false,
+        }
+    }
+
     fn state(&self) -> &T {
-        &self.0
+        &self.state
     }
 
     pub(super) fn state_mut(&mut self) -> &mut T {
-        &mut self.0
+        &mut self.state
     }
 }
 
 #[cfg(test)]
 impl RmcpWithState<Active> {
     pub(super) fn from_active(state: Active) -> Self {
-        Self(state)
+        Self::new_state(state, true)
     }
 }
 
 impl RmcpWithState<Unbound> {
     pub(super) fn address(&self) -> SocketAddr {
-        self.0.address
+        self.state.address
     }
 
     pub fn new<R: ToSocketAddrs + core::fmt::Debug>(
@@ -176,17 +265,24 @@ impl RmcpWithState<Unbound> {
             )
         })?;
 
-        Ok(Self(Unbound {
-            address,
-            policy: TransportPolicy::new(timeout),
-        }))
+        Ok(Self::new_state(
+            Unbound {
+                address,
+                policy: TransportPolicy::new(timeout),
+            },
+            false,
+        ))
     }
 
     pub fn bind(&self) -> Result<RmcpWithState<Inactive>, std::io::Error> {
         let addr = &self.state().address;
 
         log::debug!("Binding socket...");
-        let socket = UdpSocket::bind("[::]:0")?;
+        let bind_addr: SocketAddr = match addr {
+            SocketAddr::V4(_) => ([0, 0, 0, 0], 0).into(),
+            SocketAddr::V6(_) => ([0u16; 8], 0).into(),
+        };
+        let socket = UdpSocket::bind(bind_addr)?;
         socket.set_write_timeout(Some(
             self.state()
                 .policy
@@ -198,22 +294,29 @@ impl RmcpWithState<Unbound> {
         log::debug!("Opening connection to {:?}", addr);
         socket.connect(addr)?;
 
-        Ok(RmcpWithState(Inactive {
-            socket,
-            policy: self.state().policy.clone(),
-        }))
+        Ok(RmcpWithState::new_state(
+            Inactive {
+                socket,
+                policy: self.state().policy.clone(),
+            },
+            false,
+        ))
     }
 
     pub fn policy(&self) -> &TransportPolicy {
-        &self.0.policy
+        &self.state.policy
     }
 
     pub fn policy_mut(&mut self) -> &mut TransportPolicy {
-        &mut self.0.policy
+        &mut self.state.policy
     }
 }
 
 impl RmcpWithState<Inactive> {
+    pub(super) fn into_parts(self) -> (UdpSocket, TransportPolicy) {
+        (self.state.socket, self.state.policy)
+    }
+
     pub fn activate(
         self,
         rmcp_plus: bool,
@@ -239,7 +342,7 @@ impl RmcpWithState<Inactive> {
 
         log::debug!("Starting RMCP activation sequence");
 
-        let Inactive { socket, policy } = self.0;
+        let Inactive { socket, policy } = self.state;
         let deadline = policy.deadline();
         if policy.cancellation.is_cancelled() {
             return Err(ActivationError::PongReceive(
@@ -304,7 +407,7 @@ impl RmcpWithState<Inactive> {
 
         log::debug!("Authentication capabilities: {:?}", authentication_caps);
 
-        if authentication_caps.ipmi2_connections_supported && rmcp_plus {
+        let mut active = if authentication_caps.ipmi2_connections_supported && rmcp_plus {
             let suite = match suite_policy {
                 Some(CipherSuitePolicy::Exact(suite)) => suite,
                 Some(CipherSuitePolicy::BestAvailable) => {
@@ -352,9 +455,9 @@ impl RmcpWithState<Inactive> {
                 provider,
             )?;
 
-            Ok(RmcpWithState(Active::V2_0(res)))
+            RmcpWithState::new_state(Active::V2_0(res), true)
         } else if suite_policy.is_some() {
-            Err(ActivationError::RequiredRmcpPlusNotSupported)
+            return Err(ActivationError::RequiredRmcpPlusNotSupported);
         } else if authentication_caps.ipmi15_connections_supported {
             if rmcp_plus && ipmi.inner_mut().require_rmcp_plus() {
                 return Err(ActivationError::RmcpPlusRequired);
@@ -366,9 +469,47 @@ impl RmcpWithState<Inactive> {
                 password,
             )?;
 
-            Ok(RmcpWithState(Active::V1_5(activated)))
+            RmcpWithState::new_state(Active::V1_5(activated), true)
         } else {
-            Err(ActivationError::NoSupportedIpmiLANVersions)
+            return Err(ActivationError::NoSupportedIpmiLANVersions);
+        };
+
+        if active.session_id().is_some() {
+            active.reserve_teardown_sequence();
+        }
+
+        // Per IPMI v2.0 Revision 1.1 Sections 13.18 and 22.18, session setup only
+        // establishes the maximum privilege ceiling; operating above User privilege
+        // requires an explicit Set Session Privilege Level (App 0x3B) command.
+        if u8::from(privilege_level) <= u8::from(PrivilegeLevel::User) {
+            active.set_active_privilege(Some(privilege_level));
+            return Ok(active);
+        }
+
+        let previous_deadline = active.state_mut().socket_mut().limit_deadline(deadline);
+        let elevation =
+            crate::Ipmi::new(&mut active).send_recv(SetSessionPrivilegeLevel { privilege_level });
+        active
+            .state_mut()
+            .socket_mut()
+            .restore_deadline(previous_deadline);
+
+        match elevation {
+            Ok(echoed) if echoed == privilege_level => {
+                active.set_active_privilege(Some(echoed));
+                Ok(active)
+            }
+            Ok(echoed) => {
+                active.close_bounded_best_effort(CLEANUP_WAIT);
+                Err(ActivationError::SessionPrivilegeLevelMismatch {
+                    requested: privilege_level,
+                    active: echoed,
+                })
+            }
+            Err(err) => {
+                active.close_bounded_best_effort(CLEANUP_WAIT);
+                Err(ActivationError::SetSessionPrivilegeLevel(err))
+            }
         }
     }
 }
@@ -381,31 +522,65 @@ impl IpmiConnection for RmcpWithState<Active> {
     type Error = RmcpIpmiError;
 
     fn send(&mut self, request: &mut crate::connection::Request) -> Result<(), Self::SendError> {
-        match self.state_mut() {
+        let resets_bmc = self.targets_bmc_reset(request);
+        let result = match self.state_mut() {
             Active::V1_5(state) => state
                 .send(request)
-                .map_err(RmcpIpmiSendError::into_operation_error)?,
-            Active::V2_0(state) => state.send(request)?,
+                .map_err(RmcpIpmiSendError::into_operation_error),
+            Active::V2_0(state) => state.send(request),
+        };
+        match &result {
+            Ok(()) => {
+                if resets_bmc && self.healthy {
+                    self.healthy = false;
+                    self.pending_bmc_reset = true;
+                } else {
+                    self.pending_bmc_reset = false;
+                }
+            }
+            Err(RmcpIpmiError::SendOutcomeUnknown(_)) if resets_bmc => {
+                self.mark_unhealthy();
+            }
+            Err(_) => {}
         }
-
-        Ok(())
+        result
     }
 
     fn recv(&mut self) -> Result<Response, Self::RecvError> {
-        match self.state_mut() {
+        let result = match self.state_mut() {
             Active::V1_5(state) => state.recv(),
             Active::V2_0(state) => state.recv(),
+        };
+        if !matches!(result, Err(RmcpIpmiReceiveError::NoPendingRequest)) {
+            let pending_bmc_reset = core::mem::replace(&mut self.pending_bmc_reset, false);
+            if pending_bmc_reset && matches!(&result, Ok(response) if response.cc() != 0) {
+                self.healthy = true;
+            }
         }
+        result
     }
 
     fn send_recv(
         &mut self,
         request: &mut crate::connection::Request,
     ) -> Result<Response, Self::Error> {
-        match self.state_mut() {
+        let resets_bmc = self.targets_bmc_reset(request);
+        let result = match self.state_mut() {
             Active::V1_5(state) => state.send_recv(request),
             Active::V2_0(state) => state.send_recv(request),
+        };
+        if resets_bmc
+            && (matches!(&result, Ok(response) if response.cc() == 0)
+                || matches!(
+                    &result,
+                    Err(RmcpIpmiError::SendOutcomeUnknown(_)
+                        | RmcpIpmiError::OutcomeUnknown(_)
+                        | RmcpIpmiError::Receive(_))
+                ))
+        {
+            self.mark_unhealthy();
         }
+        result
     }
 }
 
@@ -498,12 +673,27 @@ fn correlate(data: &[u8], expected: ExpectedReply) -> Result<Response, RmcpIpmiR
 }
 
 impl IpmbState {
-    pub fn remaining_sequences(&self) -> usize {
+    fn unretired_sequences(&self) -> usize {
         (0..64)
             .take_while(|index| {
                 !self.retired_sequences[(self.ipmb_sequence as usize + index) & 0x3f]
             })
             .count()
+    }
+
+    pub fn remaining_sequences(&self) -> usize {
+        self.unretired_sequences()
+            .saturating_sub(usize::from(self.teardown_reserved))
+    }
+
+    pub(super) fn reserve_teardown_sequence(&mut self) {
+        self.teardown_reserved = true;
+    }
+
+    pub(super) fn prepare_for_teardown(&mut self) {
+        self.teardown_reserved = false;
+        self.pending = None;
+        self.reserved_sequences = None;
     }
 
     pub fn reserve_sequences(&mut self, minimum: usize) -> bool {
@@ -595,6 +785,9 @@ impl IpmbState {
             .reserved_sequences
             .is_some_and(|minimum| minimum < needed)
         {
+            return Err(RmcpIpmiSendError::IpmbSequenceExhausted);
+        }
+        if self.remaining_sequences() < needed {
             return Err(RmcpIpmiSendError::IpmbSequenceExhausted);
         }
         if (0..needed).any(|i| self.retired_sequences[(self.ipmb_sequence as usize + i) & 0x3f]) {
@@ -698,15 +891,15 @@ impl IpmbState {
             return Err(RmcpIpmiSendError::RequestPending);
         }
         let seq = self.ipmb_sequence as usize;
+        if self.remaining_sequences() == 0 || self.retired_sequences[seq] {
+            return Err(RmcpIpmiSendError::IpmbSequenceExhausted);
+        }
         if self
             .reserved_sequences
             .is_some_and(|minimum| self.remaining_sequences() <= minimum)
         {
             self.pending.as_mut().expect("needs_poll").poll_blocked = true;
             return Err(RmcpIpmiSendError::IpmbSequenceReserved);
-        }
-        if self.retired_sequences[seq] {
-            return Err(RmcpIpmiSendError::IpmbSequenceExhausted);
         }
         let reply = self.next_reply(
             APP_NETFN,
@@ -1419,5 +1612,48 @@ mod tests {
                 code: 0xcc
             })
         ));
+    }
+
+    #[test]
+    fn teardown_reserved_sequence_survives_requests_and_bridge_polls_until_teardown() {
+        let mut state = IpmbState::default();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        state.reserve_teardown_sequence();
+        assert_eq!(state.remaining_sequences(), 63);
+        assert!(!state.reserve_sequences(64));
+        assert!(state.reserve_sequences(63));
+        state.release_sequences();
+
+        for _ in 0..61 {
+            state.begin(&request(), deadline).unwrap();
+            state.retire_pending();
+        }
+        assert_eq!(state.remaining_sequences(), 2);
+
+        state.begin(&bridge(None), deadline).unwrap();
+        assert_eq!(state.remaining_sequences(), 0);
+        let pending = state.pending.as_ref().unwrap();
+        let ack = answer(pending.send_acks[0].unwrap(), 0, &[]);
+        let final_reply = answer(pending.final_reply, 0, &[0x42]);
+        assert!(state.receive(&ack).unwrap().is_none());
+        assert!(state.needs_poll());
+        assert!(matches!(
+            state.poll_message(),
+            Err(RmcpIpmiSendError::IpmbSequenceExhausted)
+        ));
+        assert_eq!(
+            state.receive(&final_reply).unwrap().unwrap().data(),
+            &[0x42]
+        );
+        assert_eq!(state.remaining_sequences(), 0);
+        assert!(matches!(
+            state.begin(&request(), deadline),
+            Err(RmcpIpmiSendError::IpmbSequenceExhausted)
+        ));
+
+        state.prepare_for_teardown();
+        assert_eq!(state.remaining_sequences(), 1);
+        let teardown_wire = state.begin(&request(), deadline).unwrap();
+        assert_eq!(teardown_wire[4] >> 2, 63);
     }
 }

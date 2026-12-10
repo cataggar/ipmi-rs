@@ -230,6 +230,29 @@ where
     }
 }
 
+impl Ipmi<rmcp::Rmcp> {
+    /// Active operating privilege confirmed for the current RMCP session, if active.
+    pub fn active_privilege(&self) -> Option<app::auth::PrivilegeLevel> {
+        self.inner.active_privilege()
+    }
+
+    /// Close the active IPMI session on the BMC (App `0x3C`) and clear local session state.
+    ///
+    /// Returns [`Err(rmcp::DeactivationError::NotActive)`](rmcp::DeactivationError::NotActive)
+    /// when no session is currently active. If the session was already terminated by a BMC
+    /// reset (`ColdReset` / `WarmReset`), local state is cleared and `Ok(())` is returned
+    /// immediately without sending `Close Session`. Local session state and keys are always
+    /// cleared even if the remote `Close Session` command fails or times out.
+    pub fn deactivate(&mut self) -> Result<(), rmcp::DeactivationError> {
+        self.inner.deactivate()
+    }
+
+    /// Alias for [`Self::deactivate`].
+    pub fn close(&mut self) -> Result<(), rmcp::DeactivationError> {
+        self.inner.close()
+    }
+}
+
 /// Source of SDR records; each has its own reservation and wire commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SdrSource {

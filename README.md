@@ -269,6 +269,7 @@ The following IPMI commands are currently supported in `ipmi-rs-core`:
 | Activate Session                        | 22.17                 |
 | Set Session Privilege Level             | 22.18                 |
 | Close Session                           | 22.19                 |
+| Get Session Info                        | 22.20                 |
 | Get Channel Access                      | 22.23                 |
 | Get Channel Info                        | 22.24                 |
 | Set Channel Access                      | App command 0x40      |
@@ -976,6 +977,38 @@ encrypted/authenticated traffic. Internally copied secrets and handshake
 authentication buffers are cleared, and debug output redacts both keys.
 Callers remain responsible for protecting and clearing their own input buffers.
 
+For **pre-session discovery**, `rmcp.channel_authentication_capabilities(channel, privilege)`
+and `rmcp.channel_cipher_suites(channel, CipherSuitePayload::Ipmi)` (or
+`CipherSuitePayload::Sol`) query App `0x38` and paged App `0x54` sessionlessly
+(`AuthType::None`, session ID `0`) without credentials, without opening a BMC
+session, and without requiring an ASF Presence Ping, returning typed
+`ChannelAuthenticationCapabilities` and standard/OEM `CipherSuiteRecord`
+entries. Pre-session responses are **unauthenticated**, so treat discovered
+capabilities as advisory until an authenticated session is established.
+
+For **post-login active privilege elevation**, when the requested privilege
+exceeds `PrivilegeLevel::User` (`Operator`, `Administrator`, or
+`OemProperietary`), `Rmcp` activation automatically sends
+`Set Session Privilege Level` (App `0x3B`) after RMCP+ `RAKP 4` or IPMI 1.5
+`Activate Session`, verifies the echoed active privilege
+(`rmcp.active_privilege()`), and closes the newly opened session if elevation
+is rejected or mismatched.
+
+For **session teardown**, call `rmcp.deactivate()` (or `ipmi.deactivate()`) to
+explicitly send `Close Session` (App `0x3C`) using the negotiated BMC session
+ID, clear local session state and keys unconditionally, and inspect any
+`DeactivationError` (including `DeactivationError::NotActive` when no session is
+open). An authenticated RMCP session reserves 1 of its 64 six-bit IPMB
+sequences for `Close Session` (`0x3C`) teardown (and uses 1 sequence for
+post-login `Set Session Privilege Level` when requested privilege exceeds
+`User`, leaving 62 application request sequences for `Operator`/`Administrator`
+RMCP+ sessions or 63 for `User` RMCP+ sessions), so teardown still closes the
+BMC session cleanly even after `ipmb_sequence_budget()` reaches `Some(0)` or an
+in-flight operation was cancelled via `cancellation_token()`. `Drop` and session
+reactivation also perform bounded best-effort `Close Session` cleanup, while
+sessions already terminated by a BMC reset (`ColdReset` / `WarmReset`) skip
+`Close Session` and return `Ok(())` immediately on `deactivate()`.
+
 ### Selectable RMCP+ crypto backends
 
 The default build enables `rustcrypto-backend` and does not need a native
@@ -1223,10 +1256,12 @@ session authentication,
 Get Device ID manufacturer **6653**, IPv4 control route, IPMI 1.5 channel
 capabilities with per-message/user authentication, and an available,
 session-based 802.3 LAN/IPMB channel permitting administrator access.
-It then sends App `0x3B` (Set Session Privilege Level) and requires the BMC
-to echo **administrator** as the *active* privilege before Start; a rejection,
-lower echo or lost reply stops without sending an OEM mutation. Activating
-IPMI 1.5 alone does not elevate active privilege. The receiver binds the local
+While `Rmcp` activation raises active privilege above `User`, TSOL preflight
+still re-verifies App `0x3B` (`Set Session Privilege Level`) and requires the
+BMC to echo **administrator** as the *active* privilege before `Start` (so
+sessions constructed or altered outside standard activation cannot bypass the
+check); a rejection, lower echo, or lost reply stops without sending an OEM
+mutation. The receiver binds the local
 IPv4 address on that same control route before Start; nonlocal/NAT callback
 addresses and IPv6 are not supported. Port `6230` matches ipmitool's default;
 port `0` lets the OS assign a free port, inspectable through `receiver_addr()`.

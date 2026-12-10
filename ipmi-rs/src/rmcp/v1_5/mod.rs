@@ -208,6 +208,30 @@ impl State {
         self.active_privilege = privilege;
     }
 
+    pub(super) fn session_id(&self) -> Option<NonZeroU32> {
+        self.session_id
+    }
+
+    pub(super) fn active_privilege(&self) -> Option<PrivilegeLevel> {
+        self.active_privilege
+    }
+
+    pub(super) fn set_active_privilege(&mut self, privilege: Option<PrivilegeLevel>) {
+        self.active_privilege = privilege;
+    }
+
+    pub(super) fn reserve_teardown_sequence(&mut self) {
+        self.ipmb_state.reserve_teardown_sequence();
+    }
+
+    pub(super) fn prepare_for_teardown(&mut self) {
+        self.ipmb_state.prepare_for_teardown();
+    }
+
+    pub(super) fn responder_addr(&self) -> u8 {
+        self.ipmb_state.responder_addr
+    }
+
     pub(super) fn tsol_route(&self) -> std::io::Result<(Ipv4Addr, Ipv4Addr)> {
         fn ipv4(address: SocketAddr) -> std::io::Result<Ipv4Addr> {
             let ip = match address {
@@ -228,10 +252,6 @@ impl State {
 
     pub fn require_rmcp_plus(&self) -> bool {
         self.socket.require_rmcp_plus()
-    }
-
-    pub(crate) fn session_id(&self) -> Option<NonZeroU32> {
-        self.session_id
     }
 
     pub fn activate(
