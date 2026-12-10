@@ -246,16 +246,29 @@ ID, serial and part-number bytes are
 decoded where available. A DDR4 header declaring 512 bytes needs both pages.
 Decoder output never attempts EEPROM writes.
 
+`app::auth::SetSessionPrivilegeLevel` models App `0x3B` for both IPMI 1.5 and
+RMCP+ sessions, returning the echoed *active* operating privilege (distinct
+from session activation's maximum ceiling) and mapping completion codes
+`0x80`/`0x81`/`0x82` to `SetSessionPrivilegeLevelError`. `app::auth::CloseSession`
+models App `0x3C`, supporting 4-byte `NonZeroU32` session IDs via `by_id` (or
+`From<NonZeroU32>`) and IPMI 2.0 5-byte handle close via `by_handle`, mapping
+`0x87`/`0x88` to `CloseSessionError`. `app::auth::GetSessionInfo` models App `0x3D`, supporting
+current-session, slot-index, handle, and session-ID lookups via
+`SessionLookup`, and handling 3-byte inactive slots as well as active LAN and
+serial/modem transport metadata. For channel cipher discovery (App `0x54`)
+across IPMI and SOL payloads,
+`app::auth::{GetChannelCipherSuites, CipherSuitePayload, CipherSuiteRecord}`
+and `ChannelCipherSuites::parse_records` provide fallible decoding of both
+standard (`0xC0`) and OEM (`0xC1`, 24-bit IANA) cipher-suite records.
+
 `app::tyan_tsol` separately models Tyan's IPMI 1.5 OEM NetFn 0x30
 start (0x06), stop (0x02), and keystroke (0x03) commands. A `TsolEndpoint`
 encodes an IPv4 callback address followed by a big-endian UDP port; a
 `TsolKeystroke` holds 1–14 bytes with a one-byte sequence. These sans-IO
-commands do **not** validate the target manufacturer or channel on their own.
-`app::auth::SetSessionPrivilegeLevel` models App `0x3B` and returns the
-echoed *active* privilege, distinct from Activate Session's maximum.
-Use the opt-in, identity-checked `ipmi_rs::rmcp::Rmcp` TSOL lifecycle rather
-than sending commands directly to unknown devices. TSOL is not RMCP+ SOL or
-Intel ISOL.
+commands do **not** validate the target manufacturer, channel, or active
+privilege on their own. Use the opt-in, identity-checked `ipmi_rs::rmcp::Rmcp`
+TSOL lifecycle rather than sending commands directly to unknown devices. TSOL
+is not RMCP+ SOL or Intel ISOL.
 
 `hpm` provides typed PICMG HPM.1 target capabilities, component properties,
 and upgrade/rollback/self-test status reads. Explicit backup/prepare/upload/

@@ -77,6 +77,7 @@ fn pair_with_peer(timeout: Duration, connect_peer: bool) -> (State, UdpSocket, C
             console_session_id: console_id,
             session_sequence_number: NonZeroU32::MIN,
             last_inbound_sequence: None,
+            active_privilege: None,
             state: state_crypto,
             ipmb_state: IpmbState::default(),
             sol: None,
@@ -2628,10 +2629,10 @@ fn serve_new_handshake(peer: &UdpSocket) -> (CryptoState, std::net::SocketAddr, 
 #[test]
 fn successful_capture_reconnect_uses_fresh_authenticated_identity_and_surfaces_gap() {
     use crate::app::sol::SolInstance;
-    let (state, peer, mut crypto) = pair_with_peer(Duration::from_millis(650), false);
+    let (state, peer, mut crypto) = pair_with_peer(Duration::from_millis(800), false);
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut rmcp =
-        super::super::Rmcp::new(peer.local_addr().unwrap(), Duration::from_millis(650)).unwrap();
+        super::super::Rmcp::new(peer.local_addr().unwrap(), Duration::from_millis(800)).unwrap();
     rmcp.active_state = Some(crate::rmcp::internal::RmcpWithState::from_active(
         crate::rmcp::internal::Active::V2_0(state),
     ));
@@ -2674,6 +2675,12 @@ fn successful_capture_reconnect_uses_fresh_authenticated_identity_and_surfaces_g
 
         let (mut new_crypto, from, console_id) = serve_new_handshake(&peer);
         assert_ne!(old_addr, from);
+        let (set_priv, addr) = read_from_secure(&peer, &mut new_crypto);
+        assert_eq!(addr, from);
+        assert_eq!(set_priv.session_id, 0x87654322);
+        assert_eq!(set_priv.payload[5], 0x3b);
+        assert_eq!(&set_priv.payload[6..7], &[4]);
+        reply_command_to(&peer, from, &mut new_crypto, &set_priv, console_id, 1, &[4]);
         let (new_activation, addr) = read_from_secure(&peer, &mut new_crypto);
         assert_eq!(addr, from);
         assert_eq!(new_activation.session_id, 0x87654322);
@@ -2683,7 +2690,7 @@ fn successful_capture_reconnect_uses_fresh_authenticated_identity_and_surfaces_g
             &mut new_crypto,
             &new_activation,
             console_id,
-            1,
+            2,
             &activate_response(peer.local_addr().unwrap().port()),
         );
         send_to_secure(
@@ -2693,7 +2700,7 @@ fn successful_capture_reconnect_uses_fresh_authenticated_identity_and_surfaces_g
             Message {
                 ty: PayloadType::Sol,
                 session_id: console_id,
-                session_sequence_number: 2,
+                session_sequence_number: 3,
                 payload: vec![1, 0, 0, 0, b'R'],
             },
         );
@@ -2708,7 +2715,7 @@ fn successful_capture_reconnect_uses_fresh_authenticated_identity_and_surfaces_g
             &mut new_crypto,
             &new_deactivate,
             console_id,
-            3,
+            4,
             &[],
         );
     });
@@ -2730,5 +2737,6 @@ fn successful_capture_reconnect_uses_fresh_authenticated_identity_and_surfaces_g
     assert_eq!(capture.read(&mut bytes).unwrap(), 1);
     assert_eq!(bytes[0], b'R');
     capture.close().unwrap();
+    assert_eq!(rmcp.active_privilege(), Some(PrivilegeLevel::Administrator));
     server.join().unwrap();
 }

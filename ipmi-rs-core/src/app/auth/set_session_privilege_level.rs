@@ -1,12 +1,16 @@
+#![deny(missing_docs)]
+//! IPMI Set Session Privilege Level command (IPMI v2.0 Revision 1.1, Section 22.18).
+
 use crate::connection::{CompletionErrorCode, IpmiCommand, Message, NetFn};
 
 use super::PrivilegeLevel;
 
-/// The Set Session Privilege Level command.
+/// The Set Session Privilege Level command (App `0x3B`).
 ///
-/// A session starts at User level when it is activated. This command raises the
-/// privilege level of the current session, up to the maximum that was
-/// negotiated during activation.
+/// A session starts at User level when it is activated; the maximum privilege
+/// negotiated during session activation is only a ceiling. This command sets
+/// the active operating privilege level of the current IPMI 1.5 or RMCP+
+/// (IPMI 2.0) session, up to that negotiated maximum.
 ///
 /// Reference: IPMI 2.0 Specification, section 22.18
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -45,10 +49,17 @@ impl IpmiCommand for SetSessionPrivilegeLevel {
     }
 
     fn parse_success_response(data: &[u8]) -> Result<Self::Output, Self::Error> {
-        let level = data
-            .first()
-            .copied()
-            .ok_or(SetSessionPrivilegeLevelError::NotEnoughData)?;
+        if data.is_empty() {
+            return Err(SetSessionPrivilegeLevelError::NotEnoughData);
+        }
+        let [level] = *data else {
+            return Err(SetSessionPrivilegeLevelError::UnexpectedResponseLength(
+                data.len(),
+            ));
+        };
+        if level & 0xf0 != 0 {
+            return Err(SetSessionPrivilegeLevelError::InvalidLevel(level));
+        }
 
         PrivilegeLevel::try_from(level)
             .map_err(|_| SetSessionPrivilegeLevelError::InvalidLevel(level))
@@ -60,7 +71,9 @@ impl IpmiCommand for SetSessionPrivilegeLevel {
 pub enum SetSessionPrivilegeLevelError {
     /// The response did not contain the current privilege level.
     NotEnoughData,
-    /// The BMC returned an unknown privilege level.
+    /// A successful response contained unexpected extra trailing bytes.
+    UnexpectedResponseLength(usize),
+    /// The BMC returned an unknown privilege level or nonzero reserved bits.
     InvalidLevel(u8),
     /// The requested level is not available for this user (completion code
     /// `0x80`).
@@ -104,6 +117,10 @@ mod tests {
         let level = SetSessionPrivilegeLevel::parse_success_response(&[0x04]).unwrap();
 
         assert_eq!(level, PrivilegeLevel::Administrator);
+        assert_eq!(
+            SetSessionPrivilegeLevel::parse_success_response(&[0x02]),
+            Ok(PrivilegeLevel::User)
+        );
     }
 
     #[test]
@@ -118,6 +135,18 @@ mod tests {
         let error = SetSessionPrivilegeLevel::parse_success_response(&[0x00]).unwrap_err();
 
         assert_eq!(error, SetSessionPrivilegeLevelError::InvalidLevel(0x00));
+        assert_eq!(
+            SetSessionPrivilegeLevel::parse_success_response(&[0x06]),
+            Err(SetSessionPrivilegeLevelError::InvalidLevel(0x06))
+        );
+        assert_eq!(
+            SetSessionPrivilegeLevel::parse_success_response(&[0x84]),
+            Err(SetSessionPrivilegeLevelError::InvalidLevel(0x84))
+        );
+        assert_eq!(
+            SetSessionPrivilegeLevel::parse_success_response(&[0x04, 0x04]),
+            Err(SetSessionPrivilegeLevelError::UnexpectedResponseLength(2))
+        );
     }
 
     #[test]
@@ -143,5 +172,19 @@ mod tests {
                 Some(expected)
             );
         }
+        assert_eq!(
+            SetSessionPrivilegeLevel::handle_completion_code(
+                CompletionErrorCode::CommandSpecific(0x83),
+                &[],
+            ),
+            None
+        );
+        assert_eq!(
+            SetSessionPrivilegeLevel::handle_completion_code(
+                CompletionErrorCode::try_from(0xd4).unwrap(),
+                &[],
+            ),
+            None
+        );
     }
 }

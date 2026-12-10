@@ -2,8 +2,6 @@ use crate::{
     connection::{IpmiConnection, NotEnoughData},
     Ipmi, IpmiError,
 };
-
-use ipmi_rs_core::app::auth::{CloseSession, CloseSessionError};
 use std::{net::ToSocketAddrs, time::Duration};
 
 mod socket;
@@ -22,12 +20,18 @@ pub use v2_0::{
 };
 
 pub use ipmi_rs_core::app::auth::{
-    AuthenticationAlgorithm, CipherSuite, ConfidentialityAlgorithm, IntegrityAlgorithm,
-    PrivilegeLevel,
+    ActiveSessionInfo, AuthenticationAlgorithm, ChannelAuthenticationCapabilities, CipherSuite,
+    CipherSuitePayload, CipherSuiteRecord, CipherSuiteRecordError, CloseSession, CloseSessionError,
+    ConfidentialityAlgorithm, GetSessionInfo, GetSessionInfoError, IntegrityAlgorithm,
+    PrivilegeLevel, SessionInfo, SessionLookup, SessionProtocol, SessionTransportInfo,
+    SetSessionPrivilegeLevel, SetSessionPrivilegeLevelError,
 };
 
 mod cipher_policy;
 pub use cipher_policy::CipherSuiteListError;
+
+mod presession;
+pub use presession::PreSessionError;
 
 mod sol;
 pub use sol::{
@@ -48,7 +52,7 @@ mod asf;
 pub(crate) use asf::*;
 
 mod internal;
-use internal::{Active, RmcpWithState, Unbound};
+use internal::{Active, RmcpWithState, Unbound, CLEANUP_WAIT};
 
 fn is_password_ipmb(payload: &[u8]) -> bool {
     payload.len() >= 6 && matches!(payload[1] >> 2, 0x06 | 0x07) && payload[5] == 0x47
@@ -214,6 +218,15 @@ pub enum ActivationError {
     /// The requested backend cannot be used (e.g. SymCrypt was not compiled in).
     CryptoBackend(CryptoBackendError),
     GetChannelAuthenticationCapabilities(CommandError<NotEnoughData>),
+    /// Raising the active session privilege with Set Session Privilege Level (App `0x3B`) failed.
+    SetSessionPrivilegeLevel(CommandError<crate::app::auth::SetSessionPrivilegeLevelError>),
+    /// Set Session Privilege Level succeeded, but the BMC echoed a different active privilege.
+    SessionPrivilegeLevelMismatch {
+        /// Privilege level requested for the session.
+        requested: PrivilegeLevel,
+        /// Active privilege level echoed by the BMC.
+        active: PrivilegeLevel,
+    },
     V1_5(V1_5ActivationError),
     V2_0(V2_0ActivationError),
     RmcpError(RmcpHeaderError),
@@ -317,9 +330,11 @@ pub enum DeactivationError {
 
 /// An RMCP connection to a BMC.
 ///
-/// Sessions are not closed from `Drop`, because that would block in a
-/// destructor. Call [`Rmcp::deactivate`] (or re-activate) to release the
-/// session slot deterministically.
+/// Call [`Rmcp::deactivate`] (or [`Rmcp::close`]) to explicitly send
+/// `Close Session` (App `0x3C`) and inspect any remote close error. Dropping an
+/// active [`Rmcp`] or re-activating an already active connection also performs
+/// bounded (250 ms) best-effort `Close Session` cleanup when the session has
+/// not already been terminated by a BMC reset (`ColdReset` / `WarmReset`).
 #[derive(Debug)]
 pub struct Rmcp {
     unbound_state: RmcpWithState<Unbound>,
@@ -360,6 +375,60 @@ impl Rmcp {
             .is_some_and(RmcpWithState::is_rmcp_plus)
     }
 
+    /// Active operating privilege confirmed for the current session, if active.
+    pub fn active_privilege(&self) -> Option<PrivilegeLevel> {
+        self.active_state
+            .as_ref()
+            .and_then(RmcpWithState::active_privilege)
+    }
+
+    /// Close the active IPMI session (App `0x3C`) so the BMC can release its slot,
+    /// and clear local session state and keys.
+    ///
+    /// Returns [`Err(DeactivationError::NotActive)`](DeactivationError::NotActive)
+    /// when no session is currently active. If the session was already terminated
+    /// by a BMC reset (`ColdReset` / `WarmReset`), local state is cleared and
+    /// `Ok(())` is returned immediately without sending `Close Session`.
+    /// The connection is inactive afterwards, even when the BMC rejects the
+    /// command or does not answer.
+    pub fn deactivate(&mut self) -> Result<(), DeactivationError> {
+        let Some(mut active) = self.active_state.take() else {
+            return Err(DeactivationError::NotActive);
+        };
+
+        if !active.is_healthy() {
+            log::debug!("Not closing the IPMI session: session was terminated by a BMC reset");
+            return Ok(());
+        }
+
+        // `Active::V1_5` always carries a session ID after activation; stay
+        // defensive rather than sending an ID the BMC never assigned.
+        let Some(session_id) = active.session_id() else {
+            log::debug!("Not closing the IPMI session: the active state has no session ID");
+            return Ok(());
+        };
+
+        active.prepare_for_teardown();
+        let active_policy_timeout = self.unbound_state.policy().timeout();
+        let previous = active
+            .state_mut()
+            .socket_mut()
+            .begin_cleanup(active_policy_timeout);
+        let result = Ipmi::new(&mut active).send_recv(CloseSession::by_id(session_id));
+        active.state_mut().socket_mut().end_cleanup(previous);
+
+        result.map_err(DeactivationError::CloseSession)?;
+
+        log::debug!("Closed IPMI session {:#010x}", session_id.get());
+
+        Ok(())
+    }
+
+    /// Alias for [`Self::deactivate`].
+    pub fn close(&mut self) -> Result<(), DeactivationError> {
+        self.deactivate()
+    }
+
     /// A cloneable cancellation signal checked at most every 50 ms during receives.
     pub fn cancellation_token(&self) -> CancellationToken {
         self.unbound_state.policy().cancellation.clone()
@@ -378,17 +447,16 @@ impl Rmcp {
     /// require an exact RMCP+ cipher suite without fallback. With neither
     /// crypto backend enabled, only `activate(false, ...)` is available.
     ///
-    /// An active session is closed first. A failure to close it is logged at
-    /// the `warn` level and does not stop activation. Because the close waits
-    /// for the BMC's response, re-activation can take up to the connection's
-    /// read timeout when the BMC does not answer.
+    /// Any currently active session is closed first on a bounded (250 ms)
+    /// best-effort basis after local prechecks pass.
     ///
     /// # Privilege level
-    /// Sessions start out at the `User` privilege level, and have a requested
-    /// maximum of `Administrator`, which the BMC then caps to the account's
-    /// privilege limit.
-    ///
-    /// To raise the session's privilege level, call [`SetSessionPrivilegeLevel`] after activation.
+    /// `activate` requests `Administrator` privilege and automatically sends
+    /// [`SetSessionPrivilegeLevel`] after handshake completion to elevate the
+    /// active operating privilege above `User` (closing the newly opened
+    /// session if elevation is rejected or mismatched). To request a lower
+    /// privilege such as `User` or `Operator`, use
+    /// [`Self::activate_with_session_config`] and [`SessionConfig::with_privilege`].
     ///
     /// [`SetSessionPrivilegeLevel`]: crate::app::auth::SetSessionPrivilegeLevel
     pub fn activate(
@@ -461,10 +529,9 @@ impl Rmcp {
                 .map_err(ActivationError::CryptoBackend)?;
         }
 
-        if self.is_active() {
-            if let Err(error) = self.deactivate() {
-                log::warn!("Failed to close the previous IPMI session: {error:?}");
-            }
+        if let Some(mut previous) = self.active_state.take() {
+            log::info!("De-activating RMCP connection for re-activation");
+            previous.close_bounded_best_effort(CLEANUP_WAIT);
         }
 
         let inactive = self
@@ -476,30 +543,13 @@ impl Rmcp {
         self.active_state = Some(activated);
         Ok(())
     }
+}
 
-    /// Close the active IPMI session so the BMC can release its slot.
-    ///
-    /// The connection is inactive afterwards, even when the BMC rejects the
-    /// command or does not answer.
-    pub fn deactivate(&mut self) -> Result<(), DeactivationError> {
-        let Some(active) = self.active_state.take() else {
-            return Err(DeactivationError::NotActive);
-        };
-
-        // `Active::V1_5` always carries a session ID after activation; stay
-        // defensive rather than sending an ID the BMC never assigned.
-        let Some(session_id) = active.session_id() else {
-            log::debug!("Not closing the IPMI session: the active state has no session ID");
-            return Ok(());
-        };
-
-        let mut ipmi = Ipmi::new(active);
-        ipmi.send_recv(CloseSession { session_id })
-            .map_err(DeactivationError::CloseSession)?;
-
-        log::debug!("Closed IPMI session {:#010x}", session_id.get());
-
-        Ok(())
+impl Drop for Rmcp {
+    fn drop(&mut self) {
+        if let Some(mut active) = self.active_state.take() {
+            active.close_bounded_best_effort(CLEANUP_WAIT);
+        }
     }
 }
 

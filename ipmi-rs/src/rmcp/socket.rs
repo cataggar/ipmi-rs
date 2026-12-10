@@ -41,6 +41,10 @@ impl TransportPolicy {
         }
     }
 
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     pub fn deadline(&self) -> Instant {
         let now = Instant::now();
         now.checked_add(self.timeout).unwrap_or(now)
@@ -53,6 +57,17 @@ impl TransportPolicy {
                 .as_ref()
                 .is_some_and(CancellationToken::is_cancelled)
     }
+}
+
+#[cfg(windows)]
+fn is_datagram_too_large(err: &std::io::Error) -> bool {
+    const WSAEMSGSIZE: i32 = 10040;
+    err.raw_os_error() == Some(WSAEMSGSIZE)
+}
+
+#[cfg(not(windows))]
+fn is_datagram_too_large(_err: &std::io::Error) -> bool {
+    false
 }
 
 pub fn recv_datagram(
@@ -77,6 +92,7 @@ pub fn recv_datagram(
         match socket.recv(buffer) {
             Ok(n) if n > MAX_DATAGRAM => return Err(RecvError::DatagramTooLarge),
             Ok(n) => return Ok(n),
+            Err(e) if is_datagram_too_large(&e) => return Err(RecvError::DatagramTooLarge),
             Err(e)
                 if matches!(
                     e.kind(),
@@ -170,7 +186,9 @@ impl RmcpIpmiSocket {
         max_wait: Duration,
     ) -> (CancellationToken, Option<Instant>) {
         let token = std::mem::take(&mut self.policy.cancellation);
-        let previous_deadline = self.activation_deadline.replace(Instant::now() + max_wait);
+        let now = Instant::now();
+        let deadline = now.checked_add(max_wait).unwrap_or(now);
+        let previous_deadline = self.activation_deadline.replace(deadline);
         (token, previous_deadline)
     }
 

@@ -9,8 +9,8 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use super::{
-    ActivationError, CipherSuite, CryptoProvider, Rmcp, V2_0ActivationError,
-    ValidateRakpMessage4Error,
+    checksum::Checksum, ActivationError, CipherSuite, CryptoProvider, DeactivationError,
+    PrivilegeLevel, Rmcp, V2_0ActivationError, ValidateRakpMessage4Error,
 };
 use crate::connection::{IpmiConnection, LogicalUnit, Message, Request, RequestTargetAddress};
 
@@ -41,6 +41,91 @@ fn send_handshake(socket: &UdpSocket, peer: SocketAddr, ty: u8, payload: &[u8]) 
     packet.extend_from_slice(&(payload.len() as u16).to_le_bytes());
     packet.extend_from_slice(payload);
     socket.send_to(&packet, peer).unwrap();
+}
+
+fn recv_encrypted(
+    socket: &UdpSocket,
+    k1: &[u8],
+    aes_key: &[u8; 16],
+    expected_seq: u32,
+) -> (Vec<u8>, SocketAddr) {
+    let (request, peer) = receive(socket);
+    assert_eq!(&request[..6], &[6, 0, 0xff, 7, 6, 0xc0]);
+    assert_eq!(&request[6..10], &BMC_SESSION_ID);
+    assert_eq!(&request[10..14], &expected_seq.to_le_bytes());
+    let payload_len = u16::from_le_bytes(request[14..16].try_into().unwrap()) as usize;
+    assert_eq!(payload_len, 32);
+    let tag_start = request.len() - 16;
+    assert_eq!(
+        &request[tag_start..],
+        &mac(k1, &request[4..tag_start])[..16]
+    );
+    let integrity_pad_len = request[tag_start - 2] as usize;
+    assert_eq!(request[tag_start - 1], 7);
+    assert!(request[16 + payload_len..tag_start - 2]
+        .iter()
+        .all(|byte| *byte == 0xff));
+    assert_eq!(tag_start - 2 - (16 + payload_len), integrity_pad_len);
+
+    let iv: [u8; 16] = request[16..32].try_into().unwrap();
+    let mut ciphertext = request[32..16 + payload_len].to_vec();
+    let decrypted = cbc::Decryptor::<aes::Aes128>::new(&(*aes_key).into(), &iv.into())
+        .decrypt_padded_mut::<NoPadding>(&mut ciphertext)
+        .unwrap();
+    let pad_len = *decrypted.last().unwrap() as usize;
+    let msg_end = decrypted.len() - pad_len - 1;
+    let expected_pad: Vec<u8> = (1..=pad_len as u8)
+        .chain(core::iter::once(pad_len as u8))
+        .collect();
+    assert_eq!(&decrypted[msg_end..], expected_pad.as_slice());
+    (decrypted[..msg_end].to_vec(), peer)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_encrypted_reply(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    console_session_id: &[u8; 4],
+    k1: &[u8],
+    aes_key: &[u8; 16],
+    session_seq: u32,
+    request_ipmb: &[u8],
+    body: &[u8],
+) {
+    let mut plaintext = vec![
+        request_ipmb[3],
+        request_ipmb[1] + 4,
+        0,
+        request_ipmb[0],
+        request_ipmb[4],
+        request_ipmb[5],
+        0,
+    ];
+    plaintext[2] = Checksum::from_iter(plaintext[..2].iter().copied());
+    plaintext.extend_from_slice(body);
+    plaintext.push(Checksum::from_iter(plaintext[3..].iter().copied()));
+    let pad_len = (16 - (plaintext.len() + 1) % 16) % 16;
+    for pad_byte in 1..=pad_len as u8 {
+        plaintext.push(pad_byte);
+    }
+    plaintext.push(pad_len as u8);
+    let block_len = plaintext.len();
+
+    let reply_iv: [u8; 16] = core::array::from_fn(|i| (0x90 + session_seq as usize + i) as u8);
+    cbc::Encryptor::<aes::Aes128>::new(&(*aes_key).into(), &reply_iv.into())
+        .encrypt_padded_mut::<NoPadding>(&mut plaintext, block_len)
+        .unwrap();
+    let mut reply = vec![6, 0, 0xff, 7, 6, 0xc0];
+    reply.extend_from_slice(console_session_id);
+    reply.extend_from_slice(&session_seq.to_le_bytes());
+    reply.extend_from_slice(&((16 + plaintext.len()) as u16).to_le_bytes());
+    reply.extend_from_slice(&reply_iv);
+    reply.extend_from_slice(&plaintext);
+    let integrity_pad_len = (4 - (reply.len() - 4 + 2) % 4) % 4;
+    reply.extend(std::iter::repeat_n(0xff, integrity_pad_len));
+    reply.extend_from_slice(&[integrity_pad_len as u8, 7]);
+    reply.extend_from_slice(&mac(k1, &reply[4..])[..16]);
+    socket.send_to(&reply, peer).unwrap();
 }
 
 fn run_bmc(socket: UdpSocket, wrong_rakp4_id: bool) {
@@ -149,58 +234,45 @@ fn run_bmc(socket: UdpSocket, wrong_rakp4_id: bool) {
         return;
     }
 
-    let (request, peer) = receive(&socket);
-    assert_eq!(&request[..6], &[6, 0, 0xff, 7, 6, 0xc0]);
-    assert_eq!(&request[6..10], &BMC_SESSION_ID);
-    assert_eq!(&request[10..14], &[1, 0, 0, 0]);
-    let payload_len = u16::from_le_bytes(request[14..16].try_into().unwrap()) as usize;
-    assert_eq!(payload_len, 32);
-    let tag_start = request.len() - 16;
-    assert_eq!(
-        &request[tag_start..],
-        &mac(&k1, &request[4..tag_start])[..16]
-    );
-    let integrity_pad_len = request[tag_start - 2] as usize;
-    assert_eq!(request[tag_start - 1], 7);
-    assert!(request[16 + payload_len..tag_start - 2]
-        .iter()
-        .all(|byte| *byte == 0xff));
-    assert_eq!(tag_start - 2 - (16 + payload_len), integrity_pad_len);
-
     let aes_key: [u8; 16] = k2[..16].try_into().unwrap();
-    let iv: [u8; 16] = request[16..32].try_into().unwrap();
-    let mut ciphertext = request[32..16 + payload_len].to_vec();
-    let decrypted = cbc::Decryptor::<aes::Aes128>::new(&aes_key.into(), &iv.into())
-        .decrypt_padded_mut::<NoPadding>(&mut ciphertext)
-        .unwrap();
-    let pad_len = *decrypted.last().unwrap() as usize;
-    assert_eq!(
-        &decrypted[..decrypted.len() - pad_len - 1],
-        b"\x20\x18\xc8\x81\x00\x01\xa5\xd9"
-    );
-    assert_eq!(
-        &decrypted[decrypted.len() - pad_len - 1..],
-        &[1, 2, 3, 4, 5, 6, 7, 7]
+    let (set_priv, peer) = recv_encrypted(&socket, &k1, &aes_key, 1);
+    assert_eq!(set_priv, b"\x20\x18\xc8\x81\x00\x3b\x04\x40");
+    send_encrypted_reply(
+        &socket,
+        peer,
+        &console_session_id,
+        &k1,
+        &aes_key,
+        1,
+        &set_priv,
+        &[0x04],
     );
 
-    let mut reply_plaintext = vec![
-        0x81, 0x1c, 0x63, 0x20, 0, 0x01, 0, 0x5a, 0x7b, 0x0a, 1, 2, 3, 4, 5, 5,
-    ];
-    let reply_iv: [u8; 16] = core::array::from_fn(|i| (0x90 + i) as u8);
-    cbc::Encryptor::<aes::Aes128>::new(&aes_key.into(), &reply_iv.into())
-        .encrypt_padded_mut::<NoPadding>(&mut reply_plaintext, 16)
-        .unwrap();
-    let mut reply = vec![6, 0, 0xff, 7, 6, 0xc0];
-    reply.extend_from_slice(&console_session_id);
-    reply.extend_from_slice(&1u32.to_le_bytes());
-    reply.extend_from_slice(&32u16.to_le_bytes());
-    reply.extend_from_slice(&reply_iv);
-    reply.extend_from_slice(&reply_plaintext);
-    let integrity_pad_len = (4 - (reply.len() - 4 + 2) % 4) % 4;
-    reply.extend(std::iter::repeat_n(0xff, integrity_pad_len));
-    reply.extend_from_slice(&[integrity_pad_len as u8, 7]);
-    reply.extend_from_slice(&mac(&k1, &reply[4..])[..16]);
-    socket.send_to(&reply, peer).unwrap();
+    let (cmd_req, peer) = recv_encrypted(&socket, &k1, &aes_key, 2);
+    assert_eq!(cmd_req, b"\x20\x18\xc8\x81\x04\x01\xa5\xd5");
+    send_encrypted_reply(
+        &socket,
+        peer,
+        &console_session_id,
+        &k1,
+        &aes_key,
+        2,
+        &cmd_req,
+        &[0x5a, 0x7b],
+    );
+
+    let (close_req, peer) = recv_encrypted(&socket, &k1, &aes_key, 3);
+    assert_eq!(close_req, b"\x20\x18\xc8\x81\x08\x3c\x88\x77\x66\x55\x81");
+    send_encrypted_reply(
+        &socket,
+        peer,
+        &console_session_id,
+        &k1,
+        &aes_key,
+        3,
+        &close_req,
+        &[],
+    );
 }
 
 #[test]
@@ -226,6 +298,7 @@ fn completes_handshake_and_encrypted_exchange(provider: CryptoProvider) {
     }
     .unwrap();
     assert!(rmcp.is_active());
+    assert_eq!(rmcp.active_privilege(), Some(PrivilegeLevel::Administrator));
     let mut request = Request::new(
         Message::new_raw(6, 1, vec![0xa5]),
         RequestTargetAddress::Bmc(LogicalUnit::Zero),
@@ -235,6 +308,13 @@ fn completes_handshake_and_encrypted_exchange(provider: CryptoProvider) {
     assert_eq!(response.cmd(), 1);
     assert_eq!(response.cc(), 0);
     assert_eq!(response.data(), &[0x5a, 0x7b]);
+    rmcp.deactivate().unwrap();
+    assert!(!rmcp.is_active());
+    assert_eq!(rmcp.active_privilege(), None);
+    assert!(matches!(
+        rmcp.deactivate(),
+        Err(DeactivationError::NotActive)
+    ));
     bmc.join().unwrap();
 }
 

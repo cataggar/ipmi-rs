@@ -231,14 +231,36 @@ pub struct State {
     session_sequence_number: NonZeroU32,
     console_session_id: NonZeroU32,
     last_inbound_sequence: Option<u32>,
+    active_privilege: Option<PrivilegeLevel>,
     state: CryptoState,
     ipmb_state: IpmbState,
     sol: Option<Box<SolFlow>>,
 }
 
 impl State {
-    pub(crate) fn session_id(&self) -> NonZeroU32 {
+    pub(super) fn session_id(&self) -> NonZeroU32 {
         self.session_id
+    }
+
+    pub(super) fn active_privilege(&self) -> Option<PrivilegeLevel> {
+        self.active_privilege
+    }
+
+    pub(super) fn set_active_privilege(&mut self, privilege: Option<PrivilegeLevel>) {
+        self.active_privilege = privilege;
+    }
+
+    pub(super) fn reserve_teardown_sequence(&mut self) {
+        self.ipmb_state.reserve_teardown_sequence();
+    }
+
+    pub(super) fn prepare_for_teardown(&mut self) {
+        self.ipmb_state.prepare_for_teardown();
+        self.sol_close();
+    }
+
+    pub(super) fn responder_addr(&self) -> u8 {
+        self.ipmb_state.responder_addr
     }
 
     fn send_handshake(
@@ -598,6 +620,7 @@ impl State {
             session_sequence_number,
             console_session_id: remote_console_session_id,
             last_inbound_sequence: None,
+            active_privilege: None,
             state: crypto_state,
             ipmb_state: IpmbState::default(),
             sol: None,
