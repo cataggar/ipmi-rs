@@ -28,6 +28,7 @@ To cut a new `k`-branch tag:
 # Unreleased
 
 ## `ipmi-rs`
+* Detect direct 4-byte `CloseSession::by_id` (App `0x3C`, IPMI v2.0 Revision 1.1, §22.19) requests targeting the active `Rmcp` session across `send`/`recv`/`send_recv`/`send_recv_deadline`: retire `Rmcp`'s active state on success (`cc == 0`) or ambiguous post-send failure so `Drop` does not send a duplicate `Close Session` and subsequent `deactivate()` returns `DeactivationError::NotActive`, while keeping the session active and healthy when rejected (e.g. `0x87`/`0xD4`) or when closing a different session ID or handle. ([#79])
 * Re-export `RequestedPrivilegeLevel` and `ReservedCallbackPrivilegeError` from `ipmi_rs::rmcp` and update internal RMCP and Tyan TSOL `SetSessionPrivilegeLevel` requests accordingly. ([#78])
 * `Rmcp::channel_cipher_suites` and `CipherSuitePolicy::BestAvailable` now accept full 64-page (`0x00..=0x3F`, `1024`-byte) cipher-suite lists ending on a complete record boundary per IPMI v2.0 Revision 1.1 (§22.15, Table 22-17), fail closed with `IncompleteRecord` if byte `1024` cuts off mid-record, and reset the pre-session IPMB sequence budget before `BestAvailable` discovery so `Get Channel Authentication Capabilities` (`0x38`) no longer exhausts sequence `63` on page `0x3F`. ([#77])
 * `CipherSuitePolicy::BestAvailable` now skips non-3/17 standard and OEM multi-algorithm cipher-suite records while still failing closed with `CipherSuiteListError::MismatchedAlgorithms` if a standard Suite 3 or Suite 17 record advertises multiple or non-matching algorithms. ([#76])
@@ -39,6 +40,7 @@ To cut a new `k`-branch tag:
 [#76]: https://github.com/cataggar/ipmi-rs/issues/76
 [#77]: https://github.com/cataggar/ipmi-rs/issues/77
 [#78]: https://github.com/cataggar/ipmi-rs/issues/78
+[#79]: https://github.com/cataggar/ipmi-rs/issues/79
 
 # [0.6.0-k.2](https://github.com/cataggar/ipmi-rs/tree/v0.6.0-k.2)
 
