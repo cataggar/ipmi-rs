@@ -25,7 +25,11 @@ pub enum PreSessionError {
     GetChannelCipherSuites(IpmiError<RmcpIpmiError, crate::app::auth::TooMuchData>),
     /// Advertised cipher-suite records were truncated or malformed.
     InvalidCipherSuiteRecords(CipherSuiteRecordError),
-    /// All 64 protocol pages were full (`16` bytes each) without a terminating short page.
+    /// Retained for compatibility; list index `0x3F` (64 full pages / `1024` bytes) is now
+    /// accepted as the protocol maximum per IPMI v2.0 Revision 1.1 (§22.15, Table 22-17) when
+    /// record parsing succeeds, and
+    /// `InvalidCipherSuiteRecords(CipherSuiteRecordError::IncompleteRecord)` is returned if
+    /// truncated at byte `1024`.
     IncompleteCipherSuiteList,
 }
 
@@ -91,12 +95,14 @@ impl Rmcp {
     }
 
     /// Discover all advertised RMCP+ cipher-suite records for `channel` and `payload` over
-    /// unauthenticated session-less RMCP (IPMI v2.0 Revision 1.1, §22.15, Table 22-18).
+    /// unauthenticated session-less RMCP (IPMI v2.0 Revision 1.1, §22.15, Tables 22-17 and 22-18).
     ///
-    /// Binds a fresh ephemeral UDP socket and queries consecutive `16`-byte pages (`0..64`) via
-    /// `Get Channel Cipher Suites` (`NetFn::App`, command `0x54`) until a terminating short page
-    /// (`< 16` record bytes) is received, without sending an ASF Presence Ping and without
-    /// opening or mutating any active session on `self`.
+    /// Binds a fresh ephemeral UDP socket and queries consecutive `16`-byte pages (`0x00..=0x3F`,
+    /// up to `64` pages / `1024` bytes) via `Get Channel Cipher Suites` (`NetFn::App`, command
+    /// `0x54`) until either a terminating short page (`< 16` record bytes) or list index `0x3F`
+    /// is received, without sending an ASF Presence Ping and without opening or mutating any
+    /// active session on `self`. If byte `1024` cuts off mid-record, parsing fails closed with
+    /// [`PreSessionError::InvalidCipherSuiteRecords`] (`CipherSuiteRecordError::IncompleteRecord`).
     pub fn channel_cipher_suites(
         &self,
         channel: Channel,
@@ -113,12 +119,12 @@ impl Rmcp {
                 .map_err(PreSessionError::GetChannelCipherSuites)?;
             raw_records.extend_from_slice(&page);
             if page.len() < 16 {
-                return ChannelCipherSuites::parse_records(&raw_records)
-                    .map_err(PreSessionError::InvalidCipherSuiteRecords);
+                break;
             }
         }
 
-        Err(PreSessionError::IncompleteCipherSuiteList)
+        ChannelCipherSuites::parse_records(&raw_records)
+            .map_err(PreSessionError::InvalidCipherSuiteRecords)
     }
 }
 
@@ -510,24 +516,117 @@ mod tests {
     }
 
     #[test]
-    fn sixty_four_full_pages_fail_closed_with_incomplete_cipher_suite_list() {
+    fn sixty_four_page_lists_succeed_on_complete_boundary_and_fail_closed_if_truncated() {
+        // 1. 1008-byte list (63 full 16-byte pages + empty terminating page 0x3F) succeeds.
+        // 121 * 8 (OEM) + 7 * 5 (Suite 3) + 1 * 5 (Suite 17) = 968 + 35 + 5 = 1008 bytes.
+        let mut records_1008 = Vec::with_capacity(1008);
+        for id in 0..121u8 {
+            records_1008.extend_from_slice(&[0xC1, id, 0x47, 0x1A, 0x00, 0x03, 0x44, 0x81]);
+        }
+        for _ in 0..7 {
+            records_1008.extend_from_slice(&[0xC0, 3, 0x01, 0x41, 0x81]);
+        }
+        records_1008.extend_from_slice(&[0xC0, 17, 0x03, 0x44, 0x81]);
+        assert_eq!(records_1008.len(), 1008);
+
         let socket = bind_mock_bmc();
         let address = socket.local_addr().unwrap();
-
         let bmc = thread::spawn(move || {
-            let full_page = [
-                0x01, // channel 1
-                0xC1, 0xAA, 0x47, 0x1A, 0x00, 0x03, 0x44, 0x81, // 8 bytes
-                0xC1, 0xAB, 0x47, 0x1A, 0x00, 0x03, 0x44, 0x81, // 8 bytes
-            ];
-            assert_eq!(full_page.len(), 17);
-
-            for index in 0..64u8 {
+            for (index, chunk) in records_1008.chunks(16).enumerate() {
                 let (request, peer) = recv_ipmi_request(&socket);
                 assert_eq!(request.payload[5], 0x54);
-                assert_eq!(request.payload[4] >> 2, index);
-                assert_eq!(&request.payload[6..9], &[0x0E, 0x00, 0x80 | index]);
-                send_ipmi_reply(&socket, peer, &request.payload, 0x00, &full_page);
+                assert_eq!(request.payload[4] >> 2, index as u8);
+                assert_eq!(&request.payload[6..9], &[0x0E, 0x00, 0x80 | index as u8]);
+                let mut body = vec![0x01];
+                body.extend_from_slice(chunk);
+                send_ipmi_reply(&socket, peer, &request.payload, 0x00, &body);
+            }
+            let (request, peer) = recv_ipmi_request(&socket);
+            assert_eq!(request.payload[5], 0x54);
+            assert_eq!(request.payload[4] >> 2, 63);
+            assert_eq!(&request.payload[6..9], &[0x0E, 0x00, 0x80 | 63]);
+            send_ipmi_reply(&socket, peer, &request.payload, 0x00, &[0x01]);
+            assert_no_more_datagrams(&socket);
+        });
+
+        let rmcp = Rmcp::new(address, Duration::from_secs(3)).unwrap();
+        let parsed = rmcp
+            .channel_cipher_suites(Channel::Current, CipherSuitePayload::Ipmi)
+            .unwrap();
+        bmc.join().unwrap();
+
+        assert_eq!(parsed.len(), 129);
+        assert_eq!(
+            parsed
+                .last()
+                .and_then(CipherSuiteRecord::standard_cipher_suite),
+            Some(CipherSuite::Id17)
+        );
+        assert!(!rmcp.is_active());
+
+        // 2. 1024-byte list (64 full 16-byte pages 0x00..=0x3F ending on a complete Suite 17
+        // record at byte 1024) succeeds without requesting a 65th page.
+        // 123 * 8 (OEM) + 7 * 5 (Suite 3) + 1 * 5 (Suite 17) = 984 + 35 + 5 = 1024 bytes.
+        let mut records_1024 = Vec::with_capacity(1024);
+        for id in 0..123u8 {
+            records_1024.extend_from_slice(&[0xC1, id, 0x47, 0x1A, 0x00, 0x03, 0x44, 0x81]);
+        }
+        for _ in 0..7 {
+            records_1024.extend_from_slice(&[0xC0, 3, 0x01, 0x41, 0x81]);
+        }
+        records_1024.extend_from_slice(&[0xC0, 17, 0x03, 0x44, 0x81]);
+        assert_eq!(records_1024.len(), 1024);
+
+        let socket = bind_mock_bmc();
+        let address = socket.local_addr().unwrap();
+        let bmc = thread::spawn(move || {
+            for (index, chunk) in records_1024.chunks(16).enumerate() {
+                let (request, peer) = recv_ipmi_request(&socket);
+                assert_eq!(request.payload[5], 0x54);
+                assert_eq!(request.payload[4] >> 2, index as u8);
+                assert_eq!(&request.payload[6..9], &[0x0E, 0x00, 0x80 | index as u8]);
+                let mut body = vec![0x01];
+                body.extend_from_slice(chunk);
+                send_ipmi_reply(&socket, peer, &request.payload, 0x00, &body);
+            }
+            assert_no_more_datagrams(&socket);
+        });
+
+        let rmcp = Rmcp::new(address, Duration::from_secs(3)).unwrap();
+        let parsed = rmcp
+            .channel_cipher_suites(Channel::Current, CipherSuitePayload::Ipmi)
+            .unwrap();
+        bmc.join().unwrap();
+
+        assert_eq!(parsed.len(), 131);
+        assert_eq!(
+            parsed
+                .last()
+                .and_then(CipherSuiteRecord::standard_cipher_suite),
+            Some(CipherSuite::Id17)
+        );
+        assert!(!rmcp.is_active());
+
+        // 3. 1024-byte list ending mid-record at byte 1024 fails closed with IncompleteRecord.
+        // 204 * 5 (Suite 3) + 4 truncated bytes of Suite 17 = 1024 bytes.
+        let mut truncated_1024 = Vec::with_capacity(1024);
+        for _ in 0..204 {
+            truncated_1024.extend_from_slice(&[0xC0, 3, 0x01, 0x41, 0x81]);
+        }
+        truncated_1024.extend_from_slice(&[0xC0, 17, 0x03, 0x44]);
+        assert_eq!(truncated_1024.len(), 1024);
+
+        let socket = bind_mock_bmc();
+        let address = socket.local_addr().unwrap();
+        let bmc = thread::spawn(move || {
+            for (index, chunk) in truncated_1024.chunks(16).enumerate() {
+                let (request, peer) = recv_ipmi_request(&socket);
+                assert_eq!(request.payload[5], 0x54);
+                assert_eq!(request.payload[4] >> 2, index as u8);
+                assert_eq!(&request.payload[6..9], &[0x0E, 0x00, 0x80 | index as u8]);
+                let mut body = vec![0x01];
+                body.extend_from_slice(chunk);
+                send_ipmi_reply(&socket, peer, &request.payload, 0x00, &body);
             }
             assert_no_more_datagrams(&socket);
         });
@@ -538,7 +637,9 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(PreSessionError::IncompleteCipherSuiteList)
+            Err(PreSessionError::InvalidCipherSuiteRecords(
+                CipherSuiteRecordError::IncompleteRecord
+            ))
         ));
         assert!(!rmcp.is_active());
     }

@@ -18,7 +18,10 @@ pub enum CipherSuiteListError {
     },
     /// A suite ID was advertised with algorithms different from its definition.
     MismatchedAlgorithms(CipherSuite),
-    /// The 64-page protocol limit was reached without a final short page.
+    /// Retained for compatibility; list index `0x3F` (64 full pages / `1024` bytes) is now
+    /// accepted as the protocol maximum per IPMI v2.0 Revision 1.1 (§22.15, Table 22-17) when
+    /// record boundaries are complete, and [`Self::IncompleteRecord`] is returned if truncated at
+    /// byte `1024`.
     IncompleteList,
 }
 

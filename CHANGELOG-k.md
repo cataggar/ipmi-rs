@@ -28,12 +28,14 @@ To cut a new `k`-branch tag:
 # Unreleased
 
 ## `ipmi-rs`
+* `Rmcp::channel_cipher_suites` and `CipherSuitePolicy::BestAvailable` now accept full 64-page (`0x00..=0x3F`, `1024`-byte) cipher-suite lists ending on a complete record boundary per IPMI v2.0 Revision 1.1 (§22.15, Table 22-17), fail closed with `IncompleteRecord` if byte `1024` cuts off mid-record, and reset the pre-session IPMB sequence budget before `BestAvailable` discovery so `Get Channel Authentication Capabilities` (`0x38`) no longer exhausts sequence `63` on page `0x3F`. ([#77])
 * `CipherSuitePolicy::BestAvailable` now skips non-3/17 standard and OEM multi-algorithm cipher-suite records while still failing closed with `CipherSuiteListError::MismatchedAlgorithms` if a standard Suite 3 or Suite 17 record advertises multiple or non-matching algorithms. ([#76])
 
 ## `ipmi-rs-core`
 * BREAKING: `CipherSuiteRecord` now stores `integrity: Vec<u8>` and `confidentiality: Vec<u8>` (dropping `Copy`), and `CipherSuiteRecord::algorithms()` now returns `Option<[u8; 3]>` (`Some` only for an exact single integrity/confidentiality triple) to parse variable-length multi-algorithm standard (`0xC0`) and OEM (`0xC1`) cipher-suite records per IPMI v2.0 Revision 1.1 (§22.15, Table 22-18). `ChannelCipherSuites::parse_full_data` now also skips multi-algorithm and non-matching standard records, yielding only known standard suites whose single algorithm triple matches their definition. ([#76])
 
 [#76]: https://github.com/cataggar/ipmi-rs/issues/76
+[#77]: https://github.com/cataggar/ipmi-rs/issues/77
 
 # [0.6.0-k.2](https://github.com/cataggar/ipmi-rs/tree/v0.6.0-k.2)
 

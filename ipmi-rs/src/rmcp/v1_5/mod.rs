@@ -105,6 +105,13 @@ impl State {
         self.ipmb_state.release_sequences();
     }
 
+    pub(super) fn reset_presession_ipmb_sequences(&mut self) {
+        debug_assert!(!self.activated && self.session_id.is_none());
+        if !self.activated && self.session_id.is_none() {
+            self.ipmb_state = IpmbState::default();
+        }
+    }
+
     fn send_payload(
         &mut self,
         payload: Vec<u8>,
