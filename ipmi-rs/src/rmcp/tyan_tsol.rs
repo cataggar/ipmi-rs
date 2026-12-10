@@ -9,8 +9,8 @@ use std::{
 use crate::{
     app::{
         auth::{
-            GetChannelAuthenticationCapabilities, PrivilegeLevel, SetSessionPrivilegeLevel,
-            SetSessionPrivilegeLevelError,
+            GetChannelAuthenticationCapabilities, PrivilegeLevel, RequestedPrivilegeLevel,
+            SetSessionPrivilegeLevel, SetSessionPrivilegeLevelError,
         },
         tyan_tsol::{TsolEndpoint, TsolKeystroke, TsolStart, TsolStop, UnexpectedTsolResponse},
         ChannelAccessMode, ChannelMediumType, ChannelPrivilegeLevel, ChannelProtocolType,
@@ -241,9 +241,9 @@ impl Rmcp {
 
         eligible_v15(ipmi.inner_mut())?.set_tsol_active_privilege(None);
         let active = ipmi
-            .send_recv(SetSessionPrivilegeLevel {
-                privilege_level: PrivilegeLevel::Administrator,
-            })
+            .send_recv(SetSessionPrivilegeLevel::new(
+                RequestedPrivilegeLevel::Administrator,
+            ))
             .map_err(TsolError::SetSessionPrivilege)?;
         if active != PrivilegeLevel::Administrator {
             return Err(TsolError::ActivePrivilegeMismatch(active));
