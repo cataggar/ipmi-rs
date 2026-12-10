@@ -9,7 +9,7 @@ pub enum CipherSuiteListError {
     IncompleteRecord,
     /// The BMC returned an unrecognized record marker.
     UnknownRecord(u8),
-    /// A standard cipher-suite record carried a reserved or mismatched algorithm category tag.
+    /// A cipher-suite record carried a reserved, mismatched, or out-of-order algorithm category tag.
     InvalidAlgorithmTag {
         /// Byte offset within the concatenated cipher-suite record bytes.
         offset: usize,
@@ -45,8 +45,9 @@ pub(super) fn select_best(data: &[u8]) -> Result<Option<CipherSuite>, CipherSuit
     let mut found_17 = false;
 
     for record in records {
-        if let Some(suite) = record.standard_cipher_suite() {
-            if record.algorithms() != suite.into_suite() {
+        if let Some(suite @ (CipherSuite::Id3 | CipherSuite::Id17)) = record.standard_cipher_suite()
+        {
+            if record.algorithms() != Some(suite.into_suite()) {
                 return Err(CipherSuiteListError::MismatchedAlgorithms(suite));
             }
             found_3 |= suite == CipherSuite::Id3;
@@ -88,6 +89,14 @@ mod tests {
     fn selects_suite_17_after_oem_record_and_accepts_tagged_algorithm_bytes() {
         let tagged_17 = [0xC0, 17, 0x03, 0x44, 0x81];
         assert_eq!(select_best(&tagged_17), Ok(Some(CipherSuite::Id17)));
+        assert_eq!(
+            select_best(&[0xC0, 17, 0x03, 0x04, 0x81]),
+            Ok(Some(CipherSuite::Id17))
+        );
+        assert_eq!(
+            select_best(&[0xC0, 17, 0x03, 0x44, 0x01]),
+            Ok(Some(CipherSuite::Id17))
+        );
 
         let oem_then_tagged_17 = [
             0xC1, 0xAA, 0x47, 0x1A, 0x00, 0x03, 0x44, 0x81, 0xC0, 17, 0x03, 0x44, 0x81,
@@ -97,11 +106,38 @@ mod tests {
             Ok(Some(CipherSuite::Id17))
         );
 
+        let oem_untagged_conf_then_17 = [
+            0xC1, 0xAA, 0x47, 0x1A, 0x00, 0x03, 0x44, 0x01, 0xC0, 17, 0x03, 0x44, 0x81,
+        ];
+        assert_eq!(
+            select_best(&oem_untagged_conf_then_17),
+            Ok(Some(CipherSuite::Id17))
+        );
+
+        let oem_fallback_then_17 = [
+            0xC1, 0xAA, 0x47, 0x1A, 0x00, 0x03, 0x41, 0x44, 0xC0, 17, 0x03, 0x44, 0x81,
+        ];
+        assert_eq!(
+            select_best(&oem_fallback_then_17),
+            Ok(Some(CipherSuite::Id17))
+        );
+
         let vendor_oem_then_17 = [
             0xC1, 0xAA, 0x47, 0x1A, 0x00, 0xFF, 0xC4, 0x41, 0xC0, 17, 0x03, 0x44, 0x81,
         ];
         assert_eq!(
             select_best(&vendor_oem_then_17),
+            Ok(Some(CipherSuite::Id17))
+        );
+
+        let multi_algo_records_then_17 = [
+            0xC0, 2, 0x01, 0x41, 0x44, 0x80, // multi-integrity standard record (ID 2)
+            0xC0, 12, 0x02, 0x43, 0x81, 0x82, // multi-confidentiality standard record (ID 12)
+            0xC1, 0xAA, 0x47, 0x1A, 0x00, 0x03, 0x41, 0x44, 0x80, 0x81, // multi-algo OEM
+            0xC0, 17, 0x03, 0x44, 0x81, // standard Suite 17
+        ];
+        assert_eq!(
+            select_best(&multi_algo_records_then_17),
             Ok(Some(CipherSuite::Id17))
         );
     }
@@ -115,11 +151,35 @@ mod tests {
             ))
         );
         assert_eq!(
+            select_best(&[0xc0, 17, 0x03, 0x44, 0x41, 0x81]),
+            Err(CipherSuiteListError::MismatchedAlgorithms(
+                CipherSuite::Id17
+            ))
+        );
+        assert_eq!(
+            select_best(&[0xc0, 17, 0x03, 0x44, 0x81, 0x82]),
+            Err(CipherSuiteListError::MismatchedAlgorithms(
+                CipherSuite::Id17
+            ))
+        );
+        assert_eq!(
+            select_best(&[0xc0, 3, 0x01, 0x41, 0x44, 0x81]),
+            Err(CipherSuiteListError::MismatchedAlgorithms(CipherSuite::Id3))
+        );
+        assert_eq!(
             select_best(&[0xc0, 3, 1]),
             Err(CipherSuiteListError::IncompleteRecord)
         );
         assert_eq!(
             select_best(&[0xc1, 0xaa, 0x47, 0x1a, 0x00, 0xff, 0xff]),
+            Err(CipherSuiteListError::IncompleteRecord)
+        );
+        assert_eq!(
+            select_best(&[0xc0, 17, 0x03, 0x44, 0xc1]),
+            Err(CipherSuiteListError::IncompleteRecord)
+        );
+        assert_eq!(
+            select_best(&[0xc0, 2, 0x01, 0x41, 0x44, 0xc0, 17, 0x03, 0x44, 0x81]),
             Err(CipherSuiteListError::IncompleteRecord)
         );
         assert_eq!(
@@ -141,11 +201,36 @@ mod tests {
             })
         );
         assert_eq!(
-            select_best(&[0xc0, 17, 0x03, 0x44, 0xc1]),
+            select_best(&[0xc0, 17, 0x03, 0x44, 0xc2]),
             Err(CipherSuiteListError::InvalidAlgorithmTag {
                 offset: 4,
-                byte: 0xc1,
+                byte: 0xc2,
             })
+        );
+        assert_eq!(
+            select_best(&[0xc0, 17, 0x03, 0x44, 0x81, 0x41]),
+            Err(CipherSuiteListError::InvalidAlgorithmTag {
+                offset: 5,
+                byte: 0x41,
+            })
+        );
+        assert_eq!(
+            select_best(&[0xc0, 17, 0x03, 0x44, 0x41, 0x01]),
+            Err(CipherSuiteListError::InvalidAlgorithmTag {
+                offset: 5,
+                byte: 0x01,
+            })
+        );
+        assert_eq!(
+            select_best(&[0xc0, 17, 0x03, 0x44, 0x81, 0x01]),
+            Err(CipherSuiteListError::InvalidAlgorithmTag {
+                offset: 5,
+                byte: 0x01,
+            })
+        );
+        assert_eq!(
+            select_best(&[0xc1, 0xaa, 0x47, 0x1a, 0x00, 0x03, 0x41, 0x44, 0x42]),
+            Err(CipherSuiteListError::IncompleteRecord)
         );
     }
 }

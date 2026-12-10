@@ -348,22 +348,22 @@ mod tests {
                     id: 0xAA,
                     oem_iana: Some(0x001A47),
                     authentication: 3,
-                    integrity: 4,
-                    confidentiality: 1,
+                    integrity: vec![4],
+                    confidentiality: vec![1],
                 },
                 CipherSuiteRecord {
                     id: 3,
                     oem_iana: None,
                     authentication: 1,
-                    integrity: 1,
-                    confidentiality: 1,
+                    integrity: vec![1],
+                    confidentiality: vec![1],
                 },
                 CipherSuiteRecord {
                     id: 17,
                     oem_iana: None,
                     authentication: 3,
-                    integrity: 4,
-                    confidentiality: 1,
+                    integrity: vec![4],
+                    confidentiality: vec![1],
                 },
             ]
         );
@@ -431,12 +431,82 @@ mod tests {
         assert!(records[0].is_oem());
         assert_eq!(records[0].oem_iana, Some(0x001A47));
         assert_eq!(records[0].standard_cipher_suite(), None);
-        assert_eq!(records[0].algorithms(), [0x3F, 4, 1]);
+        assert_eq!(records[0].algorithms(), Some([0x3F, 4, 1]));
 
         assert!(!records[1].is_oem());
         assert_eq!(records[1].oem_iana, None);
         assert_eq!(records[1].standard_cipher_suite(), Some(CipherSuite::Id17));
-        assert_eq!(records[1].algorithms(), [3, 4, 1]);
+        assert_eq!(records[1].algorithms(), Some([3, 4, 1]));
+    }
+
+    #[test]
+    fn variable_length_multi_algorithm_records_are_returned_over_udp() {
+        let all_records = [
+            0xC0, 2, 0x01, 0x41, 0x44, 0x80, // 6-byte multi-integrity standard record
+            0xC0, 12, 0x02, 0x43, 0x81, 0x82, // 6-byte multi-confidentiality standard record
+            0xC1, 0xAA, 0x47, 0x1A, 0x00, 0x03, 0x41, 0x44, 0x80,
+            0x81, // 10-byte multi-algorithm OEM record (split across pages)
+            0xC0, 17, 0x03, 0x44, 0x81, // 5-byte Suite 17
+        ];
+        assert_eq!(all_records.len(), 27);
+
+        let socket = bind_mock_bmc();
+        let address = socket.local_addr().unwrap();
+        let bmc = thread::spawn(move || {
+            for (index, chunk) in all_records.chunks(16).enumerate() {
+                let (request, peer) = recv_ipmi_request(&socket);
+                assert_eq!(request.payload[5], 0x54);
+                assert_eq!(&request.payload[6..9], &[0x0E, 0x00, 0x80 | index as u8]);
+                let mut body = vec![0x01];
+                body.extend_from_slice(chunk);
+                send_ipmi_reply(&socket, peer, &request.payload, 0x00, &body);
+            }
+            assert_no_more_datagrams(&socket);
+        });
+
+        let rmcp = Rmcp::new(address, Duration::from_secs(2)).unwrap();
+        let records = rmcp
+            .channel_cipher_suites(Channel::Current, CipherSuitePayload::Ipmi)
+            .unwrap();
+        bmc.join().unwrap();
+
+        assert_eq!(
+            records,
+            vec![
+                CipherSuiteRecord {
+                    id: 2,
+                    oem_iana: None,
+                    authentication: 1,
+                    integrity: vec![1, 4],
+                    confidentiality: vec![0],
+                },
+                CipherSuiteRecord {
+                    id: 12,
+                    oem_iana: None,
+                    authentication: 2,
+                    integrity: vec![3],
+                    confidentiality: vec![1, 2],
+                },
+                CipherSuiteRecord {
+                    id: 0xAA,
+                    oem_iana: Some(0x001A47),
+                    authentication: 3,
+                    integrity: vec![1, 4],
+                    confidentiality: vec![0, 1],
+                },
+                CipherSuiteRecord {
+                    id: 17,
+                    oem_iana: None,
+                    authentication: 3,
+                    integrity: vec![4],
+                    confidentiality: vec![1],
+                },
+            ]
+        );
+        assert_eq!(records[0].algorithms(), None);
+        assert_eq!(records[1].algorithms(), None);
+        assert_eq!(records[2].algorithms(), None);
+        assert_eq!(records[3].algorithms(), Some([3, 4, 1]));
     }
 
     #[test]
@@ -481,6 +551,10 @@ mod tests {
                 CipherSuiteRecordError::IncompleteRecord,
             ),
             (
+                &[0x01, 0xC0, 2, 0x01, 0x41, 0x44, 0xC0, 17, 0x03, 0x44, 0x81],
+                CipherSuiteRecordError::IncompleteRecord,
+            ),
+            (
                 &[0x01, 0xC2, 0x00, 0x00, 0x00, 0x00],
                 CipherSuiteRecordError::UnknownRecordMarker(0xC2),
             ),
@@ -490,6 +564,14 @@ mod tests {
                     offset: 3,
                     expected_tag: 0b01,
                     actual_byte: 0x84,
+                },
+            ),
+            (
+                &[0x01, 0xC0, 17, 0x03, 0x44, 0x81, 0x41],
+                CipherSuiteRecordError::InvalidAlgorithmTag {
+                    offset: 5,
+                    expected_tag: 0b10,
+                    actual_byte: 0x41,
                 },
             ),
         ];
