@@ -23,8 +23,9 @@ pub use ipmi_rs_core::app::auth::{
     ActiveSessionInfo, AuthenticationAlgorithm, ChannelAuthenticationCapabilities, CipherSuite,
     CipherSuitePayload, CipherSuiteRecord, CipherSuiteRecordError, CloseSession, CloseSessionError,
     ConfidentialityAlgorithm, GetSessionInfo, GetSessionInfoError, IntegrityAlgorithm,
-    PrivilegeLevel, SessionInfo, SessionLookup, SessionProtocol, SessionTransportInfo,
-    SetSessionPrivilegeLevel, SetSessionPrivilegeLevelError,
+    PrivilegeLevel, RequestedPrivilegeLevel, ReservedCallbackPrivilegeError, SessionInfo,
+    SessionLookup, SessionProtocol, SessionTransportInfo, SetSessionPrivilegeLevel,
+    SetSessionPrivilegeLevelError,
 };
 
 mod cipher_policy;

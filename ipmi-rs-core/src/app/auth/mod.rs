@@ -17,7 +17,10 @@ mod close_session;
 pub use close_session::{CloseSession, CloseSessionError};
 
 mod set_session_privilege_level;
-pub use set_session_privilege_level::{SetSessionPrivilegeLevel, SetSessionPrivilegeLevelError};
+pub use set_session_privilege_level::{
+    RequestedPrivilegeLevel, ReservedCallbackPrivilegeError, SetSessionPrivilegeLevel,
+    SetSessionPrivilegeLevelError,
+};
 
 mod get_session_info;
 pub use get_session_info::{

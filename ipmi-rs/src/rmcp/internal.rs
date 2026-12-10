@@ -11,7 +11,7 @@ use std::{
 use crate::{
     app::auth::{
         CipherSuite, CloseSession, GetChannelAuthenticationCapabilities, GetChannelCipherSuites,
-        PrivilegeLevel, SetSessionPrivilegeLevel,
+        PrivilegeLevel, RequestedPrivilegeLevel, SetSessionPrivilegeLevel,
     },
     connection::{
         Address, Channel, IpmbTarget, IpmiConnection, LogicalUnit, NetFn, Request,
@@ -486,9 +486,11 @@ impl RmcpWithState<Inactive> {
             return Ok(active);
         }
 
+        let requested = RequestedPrivilegeLevel::try_from(privilege_level)
+            .expect("privilege levels above User are never Callback");
         let previous_deadline = active.state_mut().socket_mut().limit_deadline(deadline);
         let elevation =
-            crate::Ipmi::new(&mut active).send_recv(SetSessionPrivilegeLevel { privilege_level });
+            crate::Ipmi::new(&mut active).send_recv(SetSessionPrivilegeLevel::new(requested));
         active
             .state_mut()
             .socket_mut()

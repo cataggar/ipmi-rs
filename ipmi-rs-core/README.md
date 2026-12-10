@@ -247,9 +247,15 @@ decoded where available. A DDR4 header declaring 512 bytes needs both pages.
 Decoder output never attempts EEPROM writes.
 
 `app::auth::SetSessionPrivilegeLevel` models App `0x3B` for both IPMI 1.5 and
-RMCP+ sessions, returning the echoed *active* operating privilege (distinct
-from session activation's maximum ceiling) and mapping completion codes
-`0x80`/`0x81`/`0x82` to `SetSessionPrivilegeLevelError`. `app::auth::CloseSession`
+RMCP+ sessions (IPMI v2.0 Revision 1.1, §22.18, Table 22-23). Requests take
+`RequestedPrivilegeLevel` (`Present` `0x00` via
+`SetSessionPrivilegeLevel::present()` to query without changing, or
+`User`/`Operator`/`Administrator`/`OemProprietary` `0x02`–`0x05`), rejecting
+reserved request value `0x01` (`Callback`) with
+`ReservedCallbackPrivilegeError`. Successful responses still decode all
+`PrivilegeLevel` values including `Callback` as the echoed *active* operating
+privilege (distinct from session activation's maximum ceiling), and completion
+codes `0x80`/`0x81`/`0x82` map to `SetSessionPrivilegeLevelError`. `app::auth::CloseSession`
 models App `0x3C`, supporting 4-byte `NonZeroU32` session IDs via `by_id` (or
 `From<NonZeroU32>`) and IPMI 2.0 5-byte handle close via `by_handle`, mapping
 `0x87`/`0x88` to `CloseSessionError`. `app::auth::GetSessionInfo` models App `0x3D`, supporting
